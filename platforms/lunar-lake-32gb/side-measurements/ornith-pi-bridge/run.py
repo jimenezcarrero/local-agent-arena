@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess as sp
 import time
 import urllib.request
@@ -69,7 +70,9 @@ def digest(path):
 
 def verify():
     git = ["git", "-C", str(SOURCE)]
-    sp.run([*git, "diff", "--quiet", BASE, "HEAD", "--", "suite"], check=True)
+    diff = sp.run([*git, "diff", "--quiet", BASE, "HEAD", "--", "suite"])
+    ensure(diff.returncode != 1, f"suite/ differs from pinned revision {BASE}")
+    ensure(diff.returncode == 0, f"cannot verify suite/ against {BASE} (git exit {diff.returncode})")
     ensure(not sp.check_output([*git, "status", "--porcelain", "--", "suite"]), "suite changed")
     sp.run(["sha256sum", "--quiet", "-c",
             HERE.parent / "flint-vs-lfm-lite/evidence/runtime-artifacts-after.sha256"], check=True)
@@ -197,6 +200,50 @@ def completed(log, job, run):
     return True
 
 
+def healthcheck(at, label):
+    try:
+        with (DATA / "health.log").open("a") as health:
+            print(at, label, "suite healthcheck (driver is Python)", file=health, flush=True)
+            try:
+                sp.run([SUITE / "tools/healthcheck.sh"], env=ENV, stdout=health, stderr=sp.STDOUT, timeout=45)
+            except sp.TimeoutExpired:
+                print("Health check timed out after 45s; continuing the cell", file=health)
+    except OSError as exc:
+        say(label, "Health check unavailable; continuing the cell:", exc)
+
+
+def monitor(proc, job, run, prev, next_health):
+    unplugged = 0
+    try:
+        while True:
+            try:
+                proc.wait(timeout=10)
+                return next_health
+            except sp.TimeoutExpired:
+                pass
+            rec = sample(job["label"])
+            if (dt.datetime.fromisoformat(rec["at"]) - dt.datetime.fromisoformat(prev["at"])).total_seconds() >= 60:
+                vmstat(prev, rec)
+                prev = rec
+            unplugged = 0 if rec["ac"] else unplugged + 1
+            ensure(unplugged < 3, "AC disconnected for three samples; inspect interrupted cell")
+            capture_slot(run, job)
+            if time.monotonic() >= next_health:
+                healthcheck(rec["at"], job["label"])
+                next_health = time.monotonic() + 3600
+    finally:
+        # The arena shell and server share the driver's private process group.
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+            except sp.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+
+
 def main():
     os.umask(0o077)
     lock = (DATA / "run.lock").open("a")
@@ -232,28 +279,8 @@ def main():
         cmd = [SUITE / "run_model.sh", tag, "65536", "131072", LLAMA, "-m", MODEL,
                *FLAGS, "--seed", str(job["seed"])]
         prev = sample(label)
-        proc = sp.Popen(cmd, env=dict(ENV, BRIDGE_PI=job["version"], STEPS=step))
-        unplugged = 0
-        while True:
-            try:
-                proc.wait(timeout=10)
-                break
-            except sp.TimeoutExpired:
-                rec = sample(label)
-                if (dt.datetime.fromisoformat(rec["at"]) - dt.datetime.fromisoformat(prev["at"])).total_seconds() >= 60:
-                    vmstat(prev, rec)
-                    prev = rec
-                unplugged = 0 if rec["ac"] else unplugged + 1
-                ensure(unplugged < 3, "AC disconnected for three samples; inspect interrupted cell")
-                capture_slot(run, job)
-                if time.monotonic() >= next_health:
-                    with (DATA / "health.log").open("a") as health:
-                        print(rec["at"], label, "suite healthcheck (driver is Python)", file=health, flush=True)
-                        try:
-                            sp.run([SUITE / "tools/healthcheck.sh"], env=ENV, stdout=health, stderr=sp.STDOUT, timeout=45)
-                        except sp.TimeoutExpired:
-                            print("Health check timed out after 45s; continuing the cell", file=health)
-                    next_health = time.monotonic() + 3600
+        proc = sp.Popen(cmd, env=dict(ENV, BRIDGE_PI=job["version"], STEPS=step), start_new_session=True)
+        next_health = monitor(proc, job, run, prev, next_health)
         sample(label)
         log = ledger.read_text()
         ensure(completed(log, job, run), f"no usable result: {label}")
