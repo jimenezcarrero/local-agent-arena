@@ -74,3 +74,25 @@ Published evidence
   clock segments omitted and trailing whitespace stripped. compare.py uses
   the private data directory, including sessions and Pi output, not this
   subset. The plan's absolute paths describe the original machine.
+
+Post-run audit (2026-12-21)
+  The measured harness is preserved at bfecbb831f0bbe0b2601ad2372ef7aaeab8751eb.
+  The follow-up fixes are for future batches. Start with a new data directory;
+  do not replace the pinned plan or mix measurements across harness revisions.
+  No GATE, SERVER_FAILED or timeout (rc=124) was recorded. The queue completed
+  all 30 scheduled cells, plus one gate retry.
+
+  The original /opt/venv/bin/pytest shebang pointed outside the sandbox.
+  Audited all 18 private Arena 3/4 sessions: every bash call mentioning
+  pytest (80 in A3, 89 in A4) used -m pytest; no missing executable or
+  interpreter errors found in tool results. The suite itself also used
+  python3 -m pytest. A1/2 used --no-session: no such errors appeared in
+  the final Pi logs, but intermediate agent commands cannot be verified.
+  In particular the A2 output-limit failures do not establish which
+  intermediate commands ran. No scores were replaced or rerun.
+
+  Future runs retain the venv at its absolute path for entry points and
+  terminate the sandbox on parent death. The Arena 1 gate blocks only A2
+  for that tag in this paired experiment; A3/4 retain all seeds. Verify
+  results and retries per label on completion and resume. An hourly health
+  check timeout is logged rather than aborting the measured process.

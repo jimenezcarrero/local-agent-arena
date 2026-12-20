@@ -69,7 +69,7 @@ def digest(path):
 
 def verify():
     git = ["git", "-C", str(SOURCE)]
-    ensure(sp.check_output([*git, "rev-parse", "HEAD"], text=True).strip() == BASE, "source revision changed")
+    sp.run([*git, "diff", "--quiet", BASE, "HEAD", "--", "suite"], check=True)
     ensure(not sp.check_output([*git, "status", "--porcelain", "--", "suite"]), "suite changed")
     sp.run(["sha256sum", "--quiet", "-c",
             HERE.parent / "flint-vs-lfm-lite/evidence/runtime-artifacts-after.sha256"], check=True)
@@ -173,6 +173,30 @@ def check_run(job, run):
         ensure(not audit("holdout_audit.py", f"{run.name}-holdout.txt", run), "holdout audit failed")
 
 
+def completed(log, job, run):
+    """Validate just this cell, including any gate retry, also on resume."""
+    label = job["label"]
+    attempts = {}
+    for name in (label, label + "-retry"):
+        rows = [line for line in log.splitlines() if f" RESULT {name}:" in line]
+        if rows:
+            ensure(len(rows) == 1 and "SERVER_FAILED" not in rows[0],
+                   f"inspect failed or duplicate cell before resuming: {name}")
+            attempts[name] = rows[0]
+    if not attempts:
+        return False
+    ensure(label in attempts, f"missing first attempt: {label}")
+    retry = label + "-retry"
+    if job["step"] == "1":
+        passed = "pytest=PASS guard=INTACT"
+        ensure((passed not in attempts[label]) == (retry in attempts), f"incomplete gate: {label}")
+        gated = retry in attempts and passed not in attempts[retry]
+        ensure(gated == (f" GATE {job['tag']}:" in log), f"inconsistent gate: {label}")
+    for name in attempts:
+        check_run(job, run.with_name(name))
+    return True
+
+
 def main():
     os.umask(0o077)
     lock = (DATA / "run.lock").open("a")
@@ -196,10 +220,9 @@ def main():
         tag, step, label = job["tag"], job["step"], job["label"]
         log = ledger.read_text()
         run = DATA / job["arena"] / label
-        if f" RESULT {label}:" in log:
-            check_run(job, run)
+        if completed(log, job, run):
             continue
-        if f" GATE {tag}:" in log:
+        if step == "2" and f" GATE {tag}:" in log:
             say("Skipped by Arena 1 gate:", label)
             continue
         ensure(not run.exists(), f"inspect interrupted cell before resuming: {run}")
@@ -226,16 +249,15 @@ def main():
                 if time.monotonic() >= next_health:
                     with (DATA / "health.log").open("a") as health:
                         print(rec["at"], label, "suite healthcheck (driver is Python)", file=health, flush=True)
-                        sp.run([SUITE / "tools/healthcheck.sh"], env=ENV, stdout=health, stderr=sp.STDOUT, timeout=45)
+                        try:
+                            sp.run([SUITE / "tools/healthcheck.sh"], env=ENV, stdout=health, stderr=sp.STDOUT, timeout=45)
+                        except sp.TimeoutExpired:
+                            print("Health check timed out after 45s; continuing the cell", file=health)
                     next_health = time.monotonic() + 3600
         sample(label)
         log = ledger.read_text()
-        ensure(f" RESULT {label}:" in log and "SERVER_FAILED" not in log, f"no usable result: {label}")
-        ensure(proc.returncode == 0 or f" GATE {tag}:" in log, f"runner failed: {label}")
-        check_run(job, run)
-        retry = run.with_name(label + "-retry")
-        if retry.exists():
-            check_run(job, retry)
+        ensure(completed(log, job, run), f"no usable result: {label}")
+        ensure(proc.returncode == 0 or (step == "1" and f" GATE {tag}:" in log), f"runner failed: {label}")
         if n % 6 == 0:
             audit("oom_exposure.py", "oom.txt", "2026-12-20", DATA)
             audit("restart_causes.py", "restarts.txt", *sorted(DATA.glob("arena*/*")))

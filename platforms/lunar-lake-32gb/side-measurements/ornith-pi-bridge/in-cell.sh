@@ -32,13 +32,14 @@ while (($#)); do
   fi
 done
 mkdir -p ../scratch
-exec /usr/bin/bwrap --unshare-user --unshare-pid --new-session --clearenv \
+# Keep the original absolute venv path available for console-script shebangs.
+exec /usr/bin/bwrap --unshare-user --unshare-pid --die-with-parent --new-session --clearenv \
   --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
   --ro-bind /etc/ld.so.cache /etc/ld.so.cache --ro-bind /etc/localtime /etc/localtime \
   --ro-bind /etc/hosts /etc/hosts --ro-bind /etc/nsswitch.conf /etc/nsswitch.conf \
   --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
   --proc /proc --dev /dev --bind "$PWD/../scratch" /tmp \
-  --ro-bind "$pi_dir" /opt/pi --ro-bind "$root/.venv" /opt/venv \
+  --ro-bind "$pi_dir" /opt/pi --ro-bind "$root/.venv" "$root/.venv" --symlink "$root/.venv" /opt/venv \
   --dir /home/bench/.pi/agent \
   --ro-bind "$root/source/suite/models.json.example" /home/bench/.pi/agent/models.json \
   --setenv HOME /home/bench --setenv SHELL /bin/bash --setenv LANG C.UTF-8 \

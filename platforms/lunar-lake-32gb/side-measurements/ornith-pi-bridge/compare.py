@@ -96,7 +96,7 @@ def compare(data):
         label = job["label"]
         if label in results:
             row = read_attempt(data, job, results[label], kills.get(label, "unknown"))
-        elif job["tag"] in tags:
+        elif job["step"] == "2" and job["tag"] in tags:
             row = dict(score="GATE", status="gated", seconds=None, notes=[])
         else:
             continue
