@@ -232,7 +232,7 @@ def monitor(proc, job, run, prev, next_health):
                 healthcheck(rec["at"], job["label"])
                 next_health = time.monotonic() + 3600
     finally:
-        # The arena shell and server share the driver's private process group.
+        # run_model.sh leads its own process group, separate from this Python driver.
         if proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
