@@ -1,9 +1,8 @@
 # Inkling 2 Mini: four or eight checkpoints at 131072?
 
-**Status: awaiting design review.** The first pair completed and the third
-session started before review. A stop was requested at that session's boundary.
-These are pre-review runs. The [pinned plan](evidence/plan.json) records
-the inputs and order, not outcomes.
+**Status: stopped for design review.** Three sessions completed before
+review and the fourth never started. The [pinned plan](evidence/plan.json)
+records the pre-review inputs and order, not outcomes.
 
 The [previous experiment](../inkling-pi/RESULT.txt) compared 32 with 4
 checkpoints on a 32 GB Core Ultra 5 238V (Arc 130V). It left the conversation
@@ -87,13 +86,21 @@ ln -s /usr/bin/false bin/sudo
 ln -s "../$impl/"{config.py,server.sh,tune.py} tuning/
 ln -s "../$impl/evidence/tuning/selected.json" tuning/selected.json
 /usr/bin/python3 -B ab.py --check
-/usr/bin/python3 -Bu ac.py
+systemd-run --user --unit=inkling-4v8 --collect --service-type=exec \
+  --working-directory="$run" --property=UMask=0077 --property=TimeoutStopSec=55s \
+  --property="StandardOutput=append:$run/data/queue.log" --property=StandardError=inherit \
+  /usr/bin/python3 -Bu ac.py
 ```
 
 `--check` verifies inputs without starting inference. `ac.py` waits up to
 two hours for AC, then holds performance mode and inhibits sleep, idle and
-lid handling for the run. Stay logged in. The original launch used a
-transient user service. Keep `data/` private: it contains Pi sessions,
+lid handling for the run. The transient user service is independent of the
+launching terminal. Stay logged in. Stop it with `systemctl --user stop
+inkling-4v8.service`. The driver handles SIGHUP, SIGINT and SIGTERM by
+unwinding the runner process group and stopping the invocation's container.
+After a hard kill, inspect Podman and port 8080 before resuming.
+
+Keep `data/` private: it contains Pi sessions,
 workspaces and host-specific details. Inspect `data/attempts.json` and
 `data/groups.json` against the ledger, logs and audits before interpreting.
 

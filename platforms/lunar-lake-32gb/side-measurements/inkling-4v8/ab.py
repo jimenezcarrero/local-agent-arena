@@ -30,6 +30,16 @@ a.ensure(a.digest(HISTORY) == "efa422d28a7fc9da71e667d000ebe891aeb78f63ab5756349
          "published baseline plan changed")
 OLD = json.loads(HISTORY.read_text())
 CFG = dict(OLD["selection"]["cfg"], vision=True)
+STOP_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+
+
+def stop(signum, frame):
+    # A terminal and a forwarding launcher can both signal the driver. Let
+    # the first signal unwind monitor() and container_env() without a second
+    # one interrupting process-group termination or Podman cleanup.
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+    a.terminate(signum, frame)
 
 
 def plan():
@@ -181,7 +191,8 @@ def run():
 
 if __name__ == "__main__":
     os.umask(0o077)
-    signal.signal(signal.SIGTERM, a.terminate)
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, stop)
     lock = (DATA / "run.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if sys.argv[1:] == ["--check"]:
