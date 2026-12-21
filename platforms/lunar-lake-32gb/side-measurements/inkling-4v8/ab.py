@@ -22,9 +22,12 @@ import arena as a
 
 REV = "42dea427917a8ead2463fc608609fa17828ebe04"
 CATALOG = "4325c699946ebf5d6ef7f839ba697bcecd3aca52"
-HISTORY = ROOT.parent / "inkling-night/data/plan.json"
+# Replays use the published copy of the old plan. Only home paths differ
+# from the private input used by the measured driver at fe81e83.
+HISTORY = a.HERE / "evidence/plan.json"
 DATA = a.DATA
-assert a.digest(HISTORY) == "b8dcf2912a3dfa17e3f4fffcc67be89cb92d591a12fad9176056f3cad966e0d8"
+a.ensure(a.digest(HISTORY) == "efa422d28a7fc9da71e667d000ebe891aeb78f63ab5756349271b45b8191b0bd",
+         "published baseline plan changed")
 OLD = json.loads(HISTORY.read_text())
 CFG = dict(OLD["selection"]["cfg"], vision=True)
 
