@@ -1,4 +1,5 @@
 """Fixed hardware/runtime and shared sampling for the Inkling comparison."""
+from contextlib import contextmanager
 import datetime as dt
 import hashlib
 import json
@@ -7,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess as sp
 import sys
+import uuid
 
 ROOT = Path.cwd()
 HERE = Path(__file__).resolve().parent
@@ -24,6 +26,42 @@ TARGET, VISION, DRAFT = ["/models/" + p.name for p in FILES]
 TUNE = ROOT / "tuning"
 URL = "http://127.0.0.1:8080"
 NAME = "inkling-night-local"
+
+
+def terminate(signum, frame):
+    # Unwind the active cell on systemd service stop.
+    raise SystemExit(128 + signum)
+
+
+@contextmanager
+def container_env(env):
+    # conmon can outlive the podman client. Never stop another invocation's
+    # server, even if ours lost a port race. --rm may already have removed it.
+    name = f"{NAME}-{uuid.uuid4().hex}"
+    try:
+        yield dict(env, INKLING_CONTAINER=name)
+    finally:
+        for args in (["stop", "-t", "5"], ["rm", "-f"]):
+            try:
+                sp.run(["podman", *args, "--ignore", name], check=True, timeout=15)
+            except (OSError, sp.SubprocessError) as exc:
+                bridge.say("Check container cleanup:", name, exc)
+
+
+@contextmanager
+def server_process(cmd, log):
+    proc = None
+    try:
+        with container_env(os.environ) as env:
+            proc = sp.Popen(cmd, stdout=log, stderr=sp.STDOUT, env=env)
+            yield proc
+    finally:
+        if proc is not None:
+            try:
+                proc.wait(timeout=5)
+            except sp.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 def flags(cfg):

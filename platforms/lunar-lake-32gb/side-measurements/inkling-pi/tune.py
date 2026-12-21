@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import statistics
 import subprocess as sp
 import sys
@@ -12,7 +13,7 @@ import threading
 import time
 import urllib.request
 
-from config import (TUNE, SUITE, HERE, NAME, META, ROOT, VERSION, URL, bridge,
+from config import (TUNE, SUITE, HERE, META, ROOT, VERSION, URL, bridge, server_process, terminate,
                     command, headroom, now, verify_weights, write, available)
 from run import ensure, say
 
@@ -108,7 +109,7 @@ def tools(folder, seeds):
     return successes
 
 
-def measure(folder, cfg, ctx, deep, qualification):
+def measure(proc, folder, cfg, ctx, deep, qualification):
     for _ in range(120):
         if proc.poll() is not None:
             raise RuntimeError("load failed; see server.log")
@@ -156,17 +157,19 @@ def measure(folder, cfg, ctx, deep, qualification):
 
 
 def test(name, cfg, ctx=65536, deep=False, qualification=False):
-    global proc
     folder = TUNE / "arena-screen" / name
-    folder.mkdir(parents=True, exist_ok=True)
     output = folder / "result.json"
     cmd = command(cfg, ctx, 701)
     if output.exists():
         saved = json.loads(output.read_text())
         ensure(saved["cmd"] == cmd, "different command on resume")
         return saved
+    # A partial trial is not a measurement failure. Preserve its evidence
+    # and stop before either the sampler or env.txt can overwrite anything.
+    ensure(not folder.exists(), f"inspect interrupted trial before resuming: {folder}")
     bridge.conditions()
     ensure(headroom() >= 20, "less than 20 GiB effective headroom")
+    folder.mkdir(parents=True)
     say("TEST", name, cfg, ctx)
     (folder / "env.txt").write_text(f"date: {now()}\nboot_id: {Path('/proc/sys/kernel/random/boot_id').read_text()}"
                                    f"cmd: {' '.join(cmd)}\n")
@@ -174,18 +177,10 @@ def test(name, cfg, ctx=65536, deep=False, qualification=False):
     worker = threading.Thread(target=sample, args=(stop, folder / "memory.jsonl"), daemon=True)
     worker.start()
     try:
-        with (folder / "server.log").open("x") as log:
-            proc = sp.Popen(cmd, stdout=log, stderr=sp.STDOUT)
-            try:
-                result = measure(folder, cfg, ctx, deep, qualification)
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                try:
-                    proc.wait(timeout=45)
-                except sp.TimeoutExpired:
-                    sp.run(["podman", "stop", "-t", "5", NAME], timeout=30)
-                    proc.wait(timeout=30)
+        with (folder / "server.log").open("x") as log, server_process(cmd, log) as proc:
+            result = measure(proc, folder, cfg, ctx, deep, qualification)
+    except FileExistsError:
+        raise
     except (RuntimeError, ValueError, OSError, KeyError) as e:
         result = dict(name=name, cfg=cfg, ctx=ctx, error=str(e))
     finally:
@@ -232,6 +227,7 @@ def choose():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     os.umask(0o077)
     lock = (TUNE / "lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

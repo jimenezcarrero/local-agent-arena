@@ -13,7 +13,7 @@ import subprocess as sp
 import time
 import urllib.request
 from compare import compare
-from config import (SERVER, TARGET, FILES, META, VERSION, TUNE,
+from config import (SERVER, TARGET, FILES, META, VERSION, TUNE, container_env, server_process, terminate,
                     headroom, flags, command, write, bridge)
 from tune import validate
 
@@ -208,6 +208,15 @@ def healthcheck(at, label):
         say(label, "Health check unavailable; continuing the cell:", exc)
 
 
+def run_cell(cmd, job, run, next_health):
+    prev = sample(job["label"])
+    with container_env(dict(ENV, BRIDGE_PI=job["version"], STEPS=job["step"])) as env:
+        proc = sp.Popen(cmd, env=env, start_new_session=True)
+        next_health = monitor(proc, job, run, prev, next_health)
+    sample(job["label"])
+    return proc.returncode, next_health
+
+
 def monitor(proc, job, run, prev, next_health):
     unplugged = 0
     try:
@@ -246,30 +255,28 @@ def smoke(cfg):
     for version in PIS:
         tag = "ink-" + version
         out = DATA / f"smoke-{version}.txt"
-        if out.exists():
+        log_path = out.with_suffix(".log")
+        if out.is_file() and re.search(rf"^RESULT {re.escape(tag)}: pi smoke (?:PASS|FAIL) \(\d+/7 checks\)$",
+                                       out.read_text(), re.M):
             continue
+        ensure(not any(p.exists() for p in (out, log_path, DATA / "pi-smoke" / tag)),
+               f"inspect interrupted smoke before resuming: {log_path}")
         conditions()
-        with (DATA / f"smoke-{version}.log").open("x") as log:
-            proc = sp.Popen(command(cfg, 65536, 701), stdout=log, stderr=sp.STDOUT)
-            try:
-                for _ in range(120):
-                    ensure(proc.poll() is None, "smoke server exited")
-                    try:
-                        with urllib.request.urlopen("http://127.0.0.1:8080/health", timeout=4) as r:
-                            if json.load(r)["status"] == "ok":
-                                break
-                    except (OSError, ValueError):
-                        pass
-                    time.sleep(1)
-                else:
-                    raise RuntimeError("no response from smoke server")
-                result = sp.run([SUITE / "tools/pi_smoke.py", tag, out],
-                                env=dict(ENV, BRIDGE_PI=version, PI_MODEL="local65k"))
-                ensure(result.returncode in (0, 1), f"smoke runner failed: {version}")
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                proc.wait(timeout=45)
+        with log_path.open("x") as log, server_process(command(cfg, 65536, 701), log) as proc:
+            for _ in range(120):
+                ensure(proc.poll() is None, "smoke server exited")
+                try:
+                    with urllib.request.urlopen("http://127.0.0.1:8080/health", timeout=4) as r:
+                        if json.load(r)["status"] == "ok":
+                            break
+                except (OSError, ValueError):
+                    pass
+                time.sleep(1)
+            else:
+                raise RuntimeError("no response from smoke server")
+            result = sp.run([SUITE / "tools/pi_smoke.py", tag, out],
+                            env=dict(ENV, BRIDGE_PI=version, PI_MODEL="local65k"))
+            ensure(result.returncode in (0, 1), f"smoke runner failed: {version}")
 
 
 def main():
@@ -316,13 +323,10 @@ def main():
         say(f"[{n}/30]", label, "Pi", job["version"], "seed", job["seed"])
         cmd = [SUITE / "run_model.sh", tag, "65536", "131072", SERVER, "-m", TARGET,
                *flags(cfg), "--seed", str(job["seed"])]
-        prev = sample(label)
-        proc = sp.Popen(cmd, env=dict(ENV, BRIDGE_PI=job["version"], STEPS=step), start_new_session=True)
-        next_health = monitor(proc, job, run, prev, next_health)
-        sample(label)
+        rc, next_health = run_cell(cmd, job, run, next_health)
         log = ledger.read_text()
         ensure(completed(log, job, run), f"no usable result: {label}")
-        ensure(proc.returncode == 0 or (step == "1" and f" GATE {tag}:" in log), f"runner failed: {label}")
+        ensure(rc == 0 or (step == "1" and f" GATE {tag}:" in log), f"runner failed: {label}")
         if n % 6 == 0:
             audit("oom_exposure.py", "oom.txt", "2026-12-21", DATA)
             audit("restart_causes.py", "restarts.txt", *sorted(DATA.glob("arena*/*")))
@@ -337,6 +341,7 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     with (DATA / "suite-vmstat.log").open("a") as out:
         sampler = sp.Popen([SUITE / "tools/vmstat_sampler.sh"], stdout=out, env=ENV)
         try:

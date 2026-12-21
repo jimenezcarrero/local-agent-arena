@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess as sp
+import signal
 import time
 
 import arena as a
@@ -46,11 +46,8 @@ def main():
             a.say(label, j["version"], j["seed"])
             cmd = [a.SUITE / "run_model.sh", j["tag"], "65536", "131072", a.SERVER,
                    "-m", a.TARGET, *flags, "--seed", str(j["seed"])]
-            prev = a.sample(label)
-            proc = sp.Popen(cmd, env=dict(a.ENV, BRIDGE_PI=j["version"], STEPS="4b"), start_new_session=True)
-            next_health = a.monitor(proc, j, run, prev, next_health)
-            a.sample(label)
-            a.ensure(proc.returncode == 0 and a.completed(ledger.read_text(), j, run), f"review {label}")
+            rc, next_health = a.run_cell(cmd, j, run, next_health)
+            a.ensure(rc == 0 and a.completed(ledger.read_text(), j, run), f"review {label}")
         for log in run.glob("server*.log"):
             a.ensure(re.search(r"context checkpoints enabled, max = 4,", log.read_text()), "wrong cap")
     a.audit("oom_exposure.py", "oom.txt", "2026-12-21", a.DATA)
@@ -60,4 +57,5 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, a.terminate)
     main()
