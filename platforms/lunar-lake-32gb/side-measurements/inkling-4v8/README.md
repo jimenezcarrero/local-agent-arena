@@ -100,13 +100,25 @@ inkling-4v8.service`. The driver handles SIGHUP, SIGINT and SIGTERM by
 unwinding the runner process group and stopping the invocation's container.
 After a hard kill, inspect Podman and port 8080 before resuming.
 
-Keep `data/` private: it contains Pi sessions,
-workspaces and host-specific details. Inspect `data/attempts.json` and
+Keep `data/` private: it contains Pi sessions, workspaces and host-specific
+details. Inspect `data/attempts.json` and
 `data/groups.json` against the ledger, logs and audits before interpreting.
+
+### Interruptions and resumes
+
+The replay driver moves each attempt's `telemetry.jsonl` and `slot.json`
+into `data/arena4/<label>/` when the runner exits, including on a handled
+interruption. Summaries read only that directory. If no `RESULT` was
+recorded, inspect and archive the whole partial directory outside `data/`
+before any authorized rerun. A hard kill or failure before directory creation
+can leave `data/telemetry.jsonl` or `data/slots/<label>.json` behind. The
+driver refuses to reuse those files. Preserve them with the interrupted
+attempt. Never clear a recorded result to retry a model failure.
 
 **Provenance.** The scripts as launched are in commit `fe81e83`. The original
 `data/plan.json` hashed to `d4648ba9b7450ac4ad9b7450eed64ca65280de3bead2d083b6788b9326dfb0f6`
 before shortening home paths to `~`. For a fresh replay, `ab.py` now reads
 the published [baseline plan](../inkling-pi/evidence/plan.json) instead of
-requiring the original private directory. That changes the driver and
-baseline hashes. Never resume the measured run with the replay driver.
+requiring the original private directory. That change and the shutdown and
+capture fixes postdate the three pre-review sessions. Use a fresh directory
+and plan for the revised driver; do not pool those sessions with a new run.

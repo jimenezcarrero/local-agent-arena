@@ -75,6 +75,27 @@ def verify():
     return dict(plan(), files=files, sha256={str(k): v for k, v in a.CHECKSUMS.items()})
 
 
+def run_cell(cmd, job, run, next_health):
+    # The pinned arena driver appends to one telemetry file and skips an
+    # existing slot capture. Use these paths only as scratch under run.lock.
+    captures = {
+        DATA / "telemetry.jsonl": run / "telemetry.jsonl",
+        DATA / "slots" / (job["label"] + ".json"): run / "slot.json",
+    }
+    for path in captures:
+        a.ensure(not path.exists(), f"archive orphaned capture before resuming: {path}")
+    try:
+        return a.run_cell(cmd, job, run, next_health)
+    finally:
+        # A partial cell keeps its own samples when moved aside. If the
+        # runner never created the directory, leave the orphan for inspection.
+        if run.is_dir():
+            for path, dest in captures.items():
+                if path.exists():
+                    a.ensure(not dest.exists(), f"capture already exists: {dest}")
+                    path.rename(dest)
+
+
 def check_cell(job, run):
     a.ensure(a.completed((DATA / "results.txt").read_text(), job, run), f"missing {job['label']}")
     for log in run.glob("server*.log"):
@@ -84,7 +105,8 @@ def check_cell(job, run):
                        "loaded multimodal model", "statistics    draft-dflash2:"):
             a.ensure(marker in text, f"{log}: missing {marker}")
         a.ensure(re.search(r"flash_attn\s+= enabled", text), "Flash Attention not enabled")
-    slot = json.loads((DATA / "slots" / (job["label"] + ".json")).read_text())
+    a.ensure((run / "telemetry.jsonl").is_file(), f"missing telemetry: {run}")
+    slot = json.loads((run / "slot.json").read_text())
     for key, value in dict(seed=job["seed"], n_ctx=131072, temperature=1, top_k=0, top_p=1,
                            min_p=0, repeat_penalty=1, speculative=True, n_predict=8192).items():
         a.ensure(slot[key] == value, f"wrong initial {key} in {run.name}")
@@ -95,13 +117,13 @@ def summarize():
     # attempts, then group by cap as well; never pool the two configurations.
     with contextlib.redirect_stdout(io.StringIO()):
         rows = a.compare(DATA)
-    samples = [json.loads(s) for s in (DATA / "telemetry.jsonl").read_text().splitlines()]
     for r in rows:
         run = DATA / "arena4" / r["label"]
         log = "\n".join(p.read_text(errors="replace") for p in run.glob("server*.log"))
         timings = re.findall(r"\|\s+eval time =\s*([\d.]+) ms /\s*(\d+) tokens", log)
-        subset = [s for s in samples if s["label"] == r["label"]]
-        a.ensure(any(s.get("drm-resident-gtt") for s in subset), "missing GPU telemetry")
+        subset = [json.loads(s) for s in (run / "telemetry.jsonl").read_text().splitlines()]
+        a.ensure(all(s["label"] == r["label"] for s in subset), f"wrong telemetry label: {run}")
+        a.ensure(any(s.get("drm-resident-gtt") for s in subset), f"missing GPU telemetry: {run}")
         lengths = [json.loads(l).get("message", {}).get("stopReason")
                    for p in run.glob("pisessions/*.jsonl") for l in p.read_text().splitlines()]
         r.update(eval_ms=sum(float(ms) for ms, n in timings),
@@ -171,7 +193,7 @@ def run():
                     cmd = [a.SUITE / "run_model.sh", job["tag"], "65536", "131072", a.SERVER,
                            "-m", a.TARGET, *meta["flags"], meta["cap_arg"], str(job["cap"]),
                            "--seed", str(job["seed"])]
-                    rc, next_health = a.run_cell(cmd, job, cell, next_health)
+                    rc, next_health = run_cell(cmd, job, cell, next_health)
                     a.ensure(rc == 0, f"runner exited {rc}")
                 check_cell(job, cell)
                 if i % 2 == 0:
