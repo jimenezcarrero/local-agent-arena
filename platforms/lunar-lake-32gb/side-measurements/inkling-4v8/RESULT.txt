@@ -1,0 +1,141 @@
+Inkling 2 Mini IQ3_S / Lunar Lake 32 GB / Arena 4 at 131072 / 2026-12-21
+
+Four checkpoints left more room for the desktop. Peak sampled server RSS
+fell in all six pairs by 425-876 MiB (median 500 MiB). Both caps passed
+all six sessions. These runs give no clear reason to choose a cap for
+speed, and do not test recovery after a long rewind.
+
+Only the checkpoint cap varied within a pair. Both arms used the upstream
+profile with --cache-ram 0, DFlash2 x2 plus ngram-mod 24-128 and the BF16
+projector loaded. Prompts were text. See README.md for artifacts, schedule
+and provenance. This is a side measurement, separate from the earlier
+text-only 32 vs 4 experiment with an 8192 MiB conversation cache.
+
+Results by Pi and cap
+  Pi       cap  pass  median s  tok/s   requests  prefill  generated  tools
+  0.80.10    4   3/3       600  10.78         93    53570      14814     69
+  0.80.10    8   3/3       601  10.51         95    58039      15201     71
+  1.10.0     4   3/3       666  10.18        101    76844      16653     77
+  1.10.0     8   3/3       606  10.56        101    76844      16653     77
+
+  Pi       cap   RSS    GTT  available   swap   full PSI   package
+  0.80.10    4  1.58  20.073      3.17   0.00      1.08%     91 C
+  0.80.10    8  2.07  20.075      2.48   0.00      2.30%     85 C
+  1.10.0     4  1.55  20.074      2.70   0.00      3.26%     85 C
+  1.10.0     8  2.37  20.077      2.27   0.00      6.32%     91 C
+
+  Memory in GiB: minimum system MemAvailable, maxima for server VmRSS,
+  drm-resident-gtt and VmSwap. PSI is the peak system full memory avg10.
+  RSS and GTT are not additive. The 861 samples include 836 with server
+  readings, roughly ten seconds apart. Short spikes can go unobserved.
+  System swap was active even though every sampled server VmSwap was zero.
+  The desktop shares RAM with the GPU. Minimum available RAM was higher
+  with four in every pair, but the differences ranged from 18 to 937 MiB.
+  Full PSI was lower with four in four of six pairs.
+
+  Decode tok/s = sum(eval tokens - 1 per request) / sum(eval seconds)
+  across each group. This build counts the first token in the eval line.
+  The 'generated' field applies this adjustment; 'decode' is unadjusted.
+  Prefill counts evaluated prompt tokens, not the full input each time.
+  Total seconds come from the arena ledger, not the whole server lifetime.
+
+Matched pairs (columns are cap 4 / cap 8 regardless of execution order)
+  Pi       seed   seconds     decode tok/s    peak RSS MiB   peak slot tokens
+  0.80.10  101    667/779      10.14/9.53      1589/2100     26605/31462
+  0.80.10  102    538/537      11.05/11.06     1619/2044     22747/22747
+  0.80.10  103    600/601      11.22/11.23     1556/2117     19059/19059
+  1.10.0   101    666/606       9.41/10.33     1586/2054     26556/26556
+  1.10.0   102    556/554      11.46/11.54     1592/2081     17474/17474
+  1.10.0   103   1088/1073      9.91/10.08     1546/2422     49492/49492
+
+  All six pairs had identical user turns within each pair. In five pairs
+  the private histories also matched on assistant text, thinking and tool
+  names/arguments. The per-request prompt lengths, evaluated prompt counts
+  and generated counts matched in those five pairs.
+
+  * Pi 0.80.10, seed 101: eight used an extra read and write, 33 vs 31
+    requests, 25985 vs 21516 prefill and 5469 vs 5082 generated tokens.
+    This accounts for the entire difference in token totals between caps.
+    Its 112-second difference compares different work.
+  * Pi 1.10.0, seed 101: four ran before the 17m32s review pause, eight
+    after it. Same work, different conditions: package peaks 85 vs 67 C;
+    system swap-out counters rose by 15673 vs 346560 pages. The 60-second
+    gap cannot be attributed to the cap alone.
+  * Pi 1.10.0, seed 103: same work, 15 seconds apart. Session 11 had a
+    throttle increment and one battery reading (see below).
+
+  Pooled median duration was 633 vs 603.5 s, decode 10.46 vs 10.54 tok/s.
+  Restricting to seeds 102/103, entirely on the reviewed driver:
+    Pi 0.80.10: median 569 vs 569 s, decode 11.145 vs 11.152 tok/s.
+    Pi 1.10.0: median 822 vs 813.5 s, decode 10.508 vs 10.649 tok/s.
+    All four pairs: 4/4 passes per cap, 86880 prefill and 21849 generated
+    per cap; median 578 vs 577.5 s. Four still used less RSS in each.
+  Also omitting the pair with the AC event leaves three matched pairs
+  just 1-2 seconds apart within each pair. These subsets check sensitivity;
+  all 12 sessions remain in the main results.
+
+What the cap exercised
+  All six cap-4 sessions reached four checkpoints; five cap-8 sessions
+  reached seven and the longest reached eight. There were 426 vs 430
+  creation events and 16 vs 1 explicit 'erasing old context checkpoint'
+  messages. Individual snapshots reached 203.694 MiB. No logged restores
+  or forced full prompt reprocessing under either cap. The maximum slot
+  held 49492 of 131072 tokens. A branch, edit or compaction that needs
+  an older snapshot could change the tradeoff. This experiment also
+  cannot isolate the effect of cache-ram, ngram-mod or vision support.
+
+Audit
+  First sample 18:53:13, last 21:31:32 CET (2h38m19s including pause,
+  load and checks); summed ledger times 2h17m45s. The queue stopped for
+  review at the empty fourth-label guard, before that session began.
+  Sessions 1-3 used fe81e83; 4-12 used 963a8ee. No session interrupted,
+  replaced or retried. Rechecked pinned inputs after completion.
+
+  All 96 turns exited zero. All 12 final pytest runs passed 3 tests;
+  both recall anchors and FUNCTIONS.md passed in each. Guards intact.
+  Rechecked workspace tests against the pinned fixture after the suite's
+  canary removal. No compactions, length stops, truncations, restarts or
+  llama-server OOM kills. Kernel journal coverage 12/12. All 390 requests
+  have complete timings. Pi histories show 96 normal stops and 294 tool
+  calls with results. All 16 tool errors were intermediate pytest failures
+  (eight per cap) while solving the task.
+
+  Verified all 12 launch commands, initial slots, sampler lines and logs:
+  one slot, 131072, 8192 initial output limit, matched seed, full Vulkan
+  layer offload (49/49 target, 6/6 draft), Vulkan projector, Flash Attention,
+  F16 KV, ubatch 1024 and prompt cache disabled. Initial prompt lengths:
+  1571 (0.80.10) and 1579 (1.10.0). Both speculative methods accepted
+  tokens in every session. Summing final counters per server, DFlash2
+  accepted 34192/51966 proposed tokens and ngram-mod 2859/46389.
+  Startup warnings included the DFlash memory-fit probe and disabled idle
+  slot caching. Session 8 also logged a failed auto-fit because GPU layers
+  were explicit. Its actual load, settings and completed requests checked
+  out. The hourly health helper emitted awk and integer-test warnings;
+  verified guards, turn exits, restart and OOM reports independently.
+
+Power and cleanup
+  The driver checked AC and performance before each session; it sampled
+  AC during runs, not continuous profile state. AC was on for 860 of 861
+  samples. In session 11 (Pi 1.10.0, seed 103, four), the throttle counter
+  rose by one at 20:55:12 during startup. The only AC-off sample, 20:57:23,
+  fell between AC-on samples at 20:57:13 and 20:57:33, below the three
+  consecutive samples required to stop. No other throttle increments.
+
+  The power daemon recorded performance at 20:57:29. Session 12 passed
+  its performance preflight and all AC samples. The wrapper reported a
+  missing hold on release after the driver had audited all 12 and printed
+  completion at 21:31:39. A source change can reapply Omarchy's AC profile;
+  the exact time the hold ended and any temporary profile change are
+  unknown. Post-run: performance with no holds, no remaining experiment
+  inhibitor, service, container or listener. Restored the initial balanced
+  profile. RAPL unavailable: power_src=none; zero fields are placeholders.
+
+Evidence
+  evidence/results.txt is the ledger. attempts.json and groups.json are
+  driver outputs. Each arena4/<label>/ has env, turns, pytest, server log,
+  initial slot and selected telemetry. Memory counters are KiB, pswpin/out
+  are cumulative system pages (4096 bytes), package_mC is millidegrees C.
+  The queue extract joins selected lines from both launches. Home paths
+  are shortened, host and boot identifiers removed, trailing whitespace
+  trimmed. Hashes in continuation.json refer to original private captures.
+  Workspaces, Pi logs, session content and process IDs are excluded.

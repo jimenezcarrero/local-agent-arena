@@ -1,16 +1,34 @@
 # Inkling 2 Mini: four or eight checkpoints at 131072?
 
-**Status: resumed at session 4 of 12 after review.** The first three
-sessions completed before review. The approved continuation runs the nine
-remaining sessions in the original order. See [provenance](#provenance)
-for the two driver versions and the pause within the second pair.
+**Use four for memory headroom on this laptop.** Both caps passed 6/6
+Arena 4 sessions. Four reduced peak sampled server RSS in all six matched
+pairs, by a median **500 MiB** (425–876 MiB). Neither cap showed server
+swap in the samples. There was no consistent speed advantage.
+
+| Pi | Cap | Passes | Median s | Decode tok/s | Peak RSS (GiB) | Min available (GiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.80.10 | 4 | 3/3 | 600 | 10.78 | 1.58 | 3.17 |
+| 0.80.10 | 8 | 3/3 | 601 | 10.51 | 2.07 | 2.48 |
+| 1.10.0 | 4 | 3/3 | 666 | 10.18 | 1.55 | 2.70 |
+| 1.10.0 | 8 | 3/3 | 606 | 10.56 | 2.37 | 2.27 |
+
+The largest slot reached 49,492 tokens. No request restored a checkpoint
+or forced full prompt reprocessing. Sessions with long rewinds could
+benefit from keeping more history. See the [paired results and audit](RESULT.txt)
+for the different work at seed 101, the review pause and the brief loss
+of AC. [Ledger](evidence/results.txt) · [Attempts](evidence/attempts.json) ·
+[Groups](evidence/groups.json) · [Per-session logs](evidence/arena4/)
+
+## Why repeat the four-checkpoint arm?
 
 The [previous experiment](../inkling-pi/RESULT.txt) compared 32 with 4
 checkpoints on a 32 GB Core Ultra 5 238V (Arc 130V). It left the conversation
 cache enabled, used DFlash2 alone and omitted the vision projector. The
 [upstream recipe](https://github.com/omacom/omarchy-local-ai/blob/4325c699946ebf5d6ef7f839ba697bcecd3aca52/recipes/inkling-2-mini-llamacpp.toml)
 now uses eight checkpoints and disables that separate cache at 131072.
-We need a fresh four-checkpoint control to isolate the effect of this limit.
+We measured a fresh four-checkpoint control to isolate the effect of this limit.
+This comparison cannot tell us whether disabling the conversation cache
+or adding `ngram-mod` helped independently.
 
 ## What changes
 
@@ -94,8 +112,10 @@ systemd-run --user --unit=inkling-4v8 --collect --service-type=exec \
 ```
 
 `--check` verifies inputs without starting inference. `ac.py` waits up to
-two hours for AC, then holds performance mode and inhibits sleep, idle and
-lid handling for the run. The transient user service is independent of the
+two hours for AC, then requests a performance hold and inhibits sleep, idle
+and lid handling. A power-source change can cancel the hold. Check
+`powerprofilesctl get` and `powerprofilesctl list-holds` after the run
+against the initial state. The transient user service is independent of the
 launching terminal. Stay logged in. Stop it with `systemctl --user stop
 inkling-4v8.service`. The driver handles SIGHUP, SIGINT and SIGTERM by
 unwinding the runner process group and stopping the invocation's container.
@@ -147,8 +167,9 @@ the following checks, rather than rerunning or replacing them:
    including 94 timed requests. The reviewed driver recognized exactly three
    completed labels and started with the fourth.
 
-The pause between the last sample of session 3 and the first of session 4
-was **17m32s**. It falls inside the Pi 1.10.0, seed 101 pair, between
-sessions, not during inference. Report that pair explicitly and check the
-conclusions against seeds 102 and 103, which use only the reviewed driver.
+The [queue extract](evidence/queue-extract.txt) shows the stop at the empty
+fourth directory, then the approved continuation. The pause between the
+last sample of session 3 and the first of session 4 was **17m32s**. It falls
+inside the Pi 1.10.0, seed 101 pair, between sessions. [RESULT.txt](RESULT.txt)
+also reports seeds 102 and 103 alone, which use only the reviewed driver.
 For independent replication use a fresh directory and all 12 sessions.
