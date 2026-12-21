@@ -1,8 +1,9 @@
 # Inkling 2 Mini: four or eight checkpoints at 131072?
 
-**Status: stopped for design review.** Three sessions completed before
-review and the fourth never started. The [pinned plan](evidence/plan.json)
-records the pre-review inputs and order, not outcomes.
+**Status: resumed at session 4 of 12 after review.** The first three
+sessions completed before review. The approved continuation runs the nine
+remaining sessions in the original order. See [provenance](#provenance)
+for the two driver versions and the pause within the second pair.
 
 The [previous experiment](../inkling-pi/RESULT.txt) compared 32 with 4
 checkpoints on a 32 GB Core Ultra 5 238V (Arc 130V). It left the conversation
@@ -118,10 +119,36 @@ an early exit before directory creation can leave `data/telemetry.jsonl` or
 Preserve them with the interrupted attempt. Never clear a recorded result
 to retry a model failure.
 
-**Provenance.** The scripts as launched are in commit `fe81e83`. The original
-`data/plan.json` hashed to `d4648ba9b7450ac4ad9b7450eed64ca65280de3bead2d083b6788b9326dfb0f6`
-before shortening home paths to `~`. For a fresh replay, `ab.py` now reads
-the published [baseline plan](../inkling-pi/evidence/plan.json) instead of
-requiring the original private directory. That change and the shutdown and
-capture fixes postdate the three pre-review sessions. Use a fresh directory
-and plan for the revised driver; do not pool those sessions with a new run.
+## Provenance
+
+| Sessions | Driver | Inputs |
+|---|---|---|
+| 1–3, before review | `fe81e83` | [Original plan](evidence/plan.json) |
+| 4–12, after review | `963a8ee` | [Continuation plan](evidence/resume-plan.json) |
+
+Both plans describe the entire schedule. The [continuation record](evidence/continuation.json)
+maps each label to its actual driver and records the plan hashes before
+shortening home paths to `~`. The first three sessions were retained after
+the following checks, rather than rerunning or replacing them:
+
+1. Recheck all six input artifacts and the 16 unchanged harness files.
+   The revised driver reads the [published baseline](../inkling-pi/evidence/plan.json),
+   byte-identical to the private baseline after shortening home paths.
+   Both plans agree on every job, flag, image, recipe and suite revision.
+   The review fixes change shutdown handling and where captures are stored.
+2. Leave the original directory intact. Copy the completed cells and ledger
+   into a separate run directory. Omit the empty fourth directory used to
+   stop the queue. Split the original telemetry into three contiguous blocks
+   by label (80, 69 and 70 samples) and copy the matching slot files. Joining
+   the blocks in schedule order reproduces the original file byte for byte.
+3. Check all 24 turn exits, settings, guards, restarts and kernel OOM coverage.
+   Each session had one server and one Pi session. Both drivers produced
+   identical per-session and grouped summaries for all three attempts,
+   including 94 timed requests. The reviewed driver recognized exactly three
+   completed labels and started with the fourth.
+
+The pause between the last sample of session 3 and the first of session 4
+was **17m32s**. It falls inside the Pi 1.10.0, seed 101 pair, between
+sessions, not during inference. Report that pair explicitly and check the
+conclusions against seeds 102 and 103, which use only the reviewed driver.
+For independent replication use a fresh directory and all 12 sessions.
