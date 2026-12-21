@@ -160,12 +160,20 @@ def run_case(index, loop):
     return True
 
 
-def case(index, loop):
-    try:
-        return run_case(index, loop)
-    except Exception as exc:
-        emit(case=index, verdict="infra-error", error=type(exc).__name__, detail=str(exc))
-        return None
+def tools(cap):
+    results = []
+    for index in range(13):
+        try:
+            results.append(run_case(index, index >= 10))
+        except Exception as exc:
+            emit(case=index, verdict="infra-error", error=type(exc).__name__, detail=str(exc))
+            results.append(None)
+            break
+    emit(cap=cap, singles=results[:10].count(True), loops=results[10:].count(True),
+         infra_errors=results.count(None), unstarted=13 - len(results))
+    if None in results:
+        return 2
+    return int(not all(results))
 
 
 def main():
@@ -178,12 +186,7 @@ def main():
     if args.stage == "speed":
         speed(args.cap)
     else:
-        results = [case(i, i >= 10) for i in range(13)]
-        emit(cap=args.cap, singles=results[:10].count(True), loops=results[10:].count(True),
-             infra_errors=results.count(None))
-        if None in results:
-            return 2
-        return int(not all(results))
+        return tools(args.cap)
 
 
 if __name__ == "__main__":
