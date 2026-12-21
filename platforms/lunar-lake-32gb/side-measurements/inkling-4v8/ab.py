@@ -87,13 +87,17 @@ def run_cell(cmd, job, run, next_health):
     try:
         return a.run_cell(cmd, job, run, next_health)
     finally:
-        # A partial cell keeps its own samples when moved aside. If the
-        # runner never created the directory, leave the orphan for inspection.
-        if run.is_dir():
-            for path, dest in captures.items():
-                if path.exists():
-                    a.ensure(not dest.exists(), f"capture already exists: {dest}")
-                    path.rename(dest)
+        # A first stop during normal cleanup must not split the two captures.
+        # Restoring the mask delivers any pending stop before the next cell.
+        previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        try:
+            if run.is_dir():
+                for path, dest in captures.items():
+                    if path.exists():
+                        a.ensure(not dest.exists(), f"capture already exists: {dest}")
+                        path.rename(dest)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def check_cell(job, run):
