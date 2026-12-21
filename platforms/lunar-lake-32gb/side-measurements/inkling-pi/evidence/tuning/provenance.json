@@ -1,0 +1,132 @@
+{
+  "image": "ghcr.io/omacom/omarchy-local-ai/llamacpp-inkling2@sha256:30fa9a62980e2125993624e4e93fbb01b354b3c2062a2e52c97cc715c360a38f",
+  "recipe": {
+    "name": "Inkling 2 Mini",
+    "runtime": "llamacpp-inkling2",
+    "vendor": "thinkingmachines",
+    "architecture": "moe",
+    "input": [
+      "text",
+      "image"
+    ],
+    "hardware": [
+      {
+        "gpu": "intel-arc-b390",
+        "measured": "measurements/inkling-2-mini-llamacpp-arc-b390.toml"
+      },
+      {
+        "gpu": "intel-arc-140v",
+        "measured": "measurements/inkling-2-mini-llamacpp-arc-140v.toml"
+      },
+      {
+        "gpu": "amd-strix-point",
+        "measured": "measurements/inkling-2-mini-llamacpp-strix-point.toml"
+      },
+      {
+        "gpu": "amd-strix-halo",
+        "measured": "measurements/inkling-2-mini-llamacpp-strix-halo.toml"
+      },
+      {
+        "gpu": "amd-gfx1200",
+        "measured": "measurements/inkling-2-mini-llamacpp-rx9060xt.toml"
+      }
+    ],
+    "artifacts": [
+      {
+        "repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+        "revision": "f0da1097633dd7c2f5733e4077cff861be122245",
+        "license": "apache-2.0",
+        "files": [
+          "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf",
+          "mmproj-Inkling-2-Mini-BF16.gguf"
+        ],
+        "model": "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf"
+      },
+      {
+        "repo": "na0x2c6/Inkling-2-Mini-DFlash2-GGUF",
+        "revision": "e12c9c89cf07a2e063a7a95cc753165c662976d1",
+        "license": "apache-2.0",
+        "files": [
+          "Inkling-2-Mini-DFlash2-Q4_K_M.gguf"
+        ],
+        "draft": "Inkling-2-Mini-DFlash2-Q4_K_M.gguf"
+      }
+    ],
+    "variant": [
+      {
+        "ctx": 262144,
+        "peak_ram_gib": 29,
+        "peak_gpu_gib": 28
+      },
+      {
+        "ctx": 131072,
+        "peak_ram_gib": 22,
+        "peak_gpu_gib": 21
+      },
+      {
+        "ctx": 65536,
+        "peak_ram_gib": 4,
+        "peak_gpu_gib": 15,
+        "args": [
+          "--cache-type-k",
+          "q8_0",
+          "--cache-type-v",
+          "q8_0"
+        ]
+      }
+    ],
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 1.0,
+      "top_k": 0
+    },
+    "server": {
+      "args": [
+        "--parallel",
+        "1",
+        "--ubatch-size",
+        "1024",
+        "--flash-attn",
+        "on",
+        "--jinja",
+        "--spec-type",
+        "draft-dflash2",
+        "--spec-draft-n-max",
+        "2",
+        "--mmproj",
+        "/models/mmproj-Inkling-2-Mini-BF16.gguf",
+        "--mmproj-offload"
+      ]
+    }
+  },
+  "files": [
+    {
+      "repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+      "revision": "f0da1097633dd7c2f5733e4077cff861be122245",
+      "path": "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf",
+      "dest": "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf",
+      "size": 11425259648,
+      "license": "apache-2.0",
+      "sha256": "8a3515374c3cd9b65a1677b17e805bb1e32df8e98756e5f0d2fe1837d62aa4cb"
+    },
+    {
+      "repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+      "revision": "f0da1097633dd7c2f5733e4077cff861be122245",
+      "path": "mmproj-Inkling-2-Mini-BF16.gguf",
+      "dest": "mmproj-Inkling-2-Mini-BF16.gguf",
+      "size": 641806176,
+      "license": "apache-2.0",
+      "sha256": "4f8608d079a581c585b502b456630d935066e2382c53aa4b2aef0a231505b4ba"
+    },
+    {
+      "repo": "na0x2c6/Inkling-2-Mini-DFlash2-GGUF",
+      "revision": "e12c9c89cf07a2e063a7a95cc753165c662976d1",
+      "path": "Inkling-2-Mini-DFlash2-Q4_K_M.gguf",
+      "dest": "Inkling-2-Mini-DFlash2-Q4_K_M.gguf",
+      "size": 299939136,
+      "license": "apache-2.0",
+      "sha256": "f98480a6cbfedb7e10edf4821e380b5764ab53951858ea685c69533f782df21a"
+    }
+  ],
+  "runtime_id": "llamacpp-inkling2"
+}

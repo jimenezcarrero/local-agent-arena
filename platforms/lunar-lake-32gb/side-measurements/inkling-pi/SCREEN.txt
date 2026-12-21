@@ -1,0 +1,50 @@
+Inkling 2 Mini / Intel Lunar Lake, 21 December 2026
+
+The selected text profile retains the installed recipe's DFlash2 cap 2,
+F16 KV and microbatch 1024. The useful change for this laptop is memory
+headroom: use 65536 when a larger context is unnecessary. The comparison
+does not demonstrate a speedup over the installed recipe.
+
+At 65536, the first DFlash2 x2 trial finished the 4096/128 cold + 4608/128
+cached pair in 37.73 s vs 43.72 s without speculation (-13.7%). Median
+generation rose from 12.22 to 16.22 tok/s, at a cost of 2.07 GiB peak
+resident GTT. Cap 4 had the fastest generation (17.23 tok/s), but its
+pair took 39.06 s, and its single 16K probe took 99.3 vs 95.2 s. The fixed
+rule selected cap 2. The later cap 2 recheck took 40.22 s, 6.6% above
+the initial trial. This drift exceeds the observed cap 2 vs 4 margin.
+The cap 2 recheck was still 8.0% quicker than the no-draft trial.
+
+At the same window and cap 2, Q8_0 and Q4_0 used 15.32 and 14.65 GiB
+GTT vs 16.89 GiB F16 on recheck. Their pair times were 43.81 and 45.31 s.
+Microbatch 128 saved 2.91 GiB vs 1024, but cold prefill fell from 204.1
+to 93.6 tok/s. The projector trial took 40.19 s and 17.23 GiB; the text
+recheck took 40.22 s and 16.89 GiB. Keep vision for image work. The
+arena omitted the projector because all its inputs are text.
+
+Final validation        32768       65536      131072
+Pair (median s)          40.26       40.22       40.68
+Cold TTFT (s)            19.97       20.07       20.49
+Follow TTFT (s)           3.41        3.46        3.36
+Decode (tok/s)           14.98       15.16       15.12
+Peak GTT (GiB)           15.52       16.89       19.67
+Min available (GiB)       8.55        7.11        3.83
+Tool probes                3/3       10/10       10/10
+
+All 39 follow-ups reused 4092 tokens and evaluated 516. The three
+windows had similar timing at these depths. This does not predict speed
+at 131K filled. All 53 streamed tool probes across 13 trials returned
+valid list-directory commands. Four of six cold/follow content hashes
+matched between x2 and disabled; six of six matched between x2 and x4.
+Identical seeds do not guarantee identical text. A listing probe is not
+a coding evaluation. The arenas measure only the selected backend.
+
+1422 telemetry samples, AC throughout. Maximum sampled package temperature
+93 C. The package throttle count advanced once, during ub128 startup.
+No sampled llama-server VmSwap; the transient screen service reported
+4.8 MiB swap at peak. System swap in use grew by about 2.0 GiB over the
+screen. Zero server OOM kills across 13 covered windows.
+The test ran alongside the desktop. GTT is sampled per-process residency,
+not total memory. MemAvailable is system-wide and excludes GPUReclaim.
+
+See evidence/tuning/table.txt for all trials. Recreate it from this
+directory with `python3 screen_report.py evidence/tuning`.
