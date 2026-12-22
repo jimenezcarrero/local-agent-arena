@@ -30,6 +30,35 @@ following **same-cap** launch took 29.73, 29.79 and 29.92 s. Yet launch
 4 had the shortest median decode. Cap alone cannot account for this
 split. There was no slow cap-4 launch here for a within-cap comparison.
 
+### The earlier 33% decode gain did not repeat
+
+[PR #121](https://github.com/jimenezcarrero/local-agent-arena/pull/121)
+compared a slow-prefill cap-4 launch (median D 18.34 s) with a normal
+cap-2 launch (27.54 s). Here all three cap-4 launches had normal prefill
+and median D of 25.55–25.67 s. The earlier sensitivity calculation
+replaced cold prefill while holding decode fixed. These measurements
+undercut that assumption: even at fixed cap, slow prefill coincided
+with faster decode. The hypothetical 13% and 8% wall-time gains in
+#121 should not be used as forecasts.
+
+The six scored requests per launch generated 768 tokens. At each cap,
+accepted and proposed totals matched across launches, including the
+[earlier cells](https://github.com/jimenezcarrero/local-agent-arena/blob/a5a1a5b05c8baaf04c353dceaef042f1fa61f931/platforms/lunar-lake-32gb/side-measurements/muse15-tuning/requests.jsonl).
+Estimated ms per verification step = total `predicted_ms` divided by
+generated minus accepted tokens. Historical values are descriptive only.
+
+| Cap | Accepted / proposed | Slow prefill: ms/step | Normal prefill: ms/step |
+|---|---:|---|---|
+| 2 | 471 / 576 | 225 (launch 4) | 258, 284 (launches 1, 5); 261 (#121 cell 1) |
+| 4 | 553 / 821 | 250 (#121 cell 3) | 345, 345, 350 (launches 2, 3, 6) |
+
+All three full follow-ups in launch 4 had median GT0 clocks of 1,850 MHz.
+In launches 2, 3, 5 and 6 they ranged from 1,150 to 1,350 MHz with
+throttling in most samples. These windows include cached prompt work.
+Fast prefill may leave less power available for decode, inflating the
+apparent advantage of a slow-prefill launch. #121 had no GPU clock
+measurements, so this explanation for its result remains a hypothesis.
+
 ### Cap 4 / cap 2 ratios
 
 Ratios of unrounded launch medians. Wins count lower D at matched seeds.
@@ -46,6 +75,14 @@ passed. Block 2's much lower W for cap 4 came with *higher* D. No
 rematching or historical pooling. Three seeds on a server are not
 three independent launches. Six launches cannot establish the frequency
 or cap dependence of slow starts, or predict coding performance.
+
+The normal blocks differed in power limiting. In block 1, PL4 was the
+only limit observed during launch 1's warm-up and first cold prefill.
+Paired D rose from 21.48 to 25.62 to 29.64 s across different seeds.
+Launch 2 reported PL1 in every scored cold prefill sample. This may have
+favored cap 2. In block 3 both launches were mostly power-limited during
+cold prefill. Cap 4 reduced D by 9.8%, W by 1.7% and H by 10.4% there.
+That single block does not override the predeclared comparison.
 
 ## What differed during prefill?
 
@@ -65,8 +102,9 @@ Throttle is the fraction of samples with GT0 throttle status asserted.
 | 6 | 1,450 | 90.0% | 99.53% | 0.172 | 21,211 | 8 |
 
 The slow launch was busy at high clocks with **less** GPU throttling.
-Busy cycles do not measure useful work or distinguish memory stalls
-from compute. CPU use was low throughout. GT0 reported PL1 and PL4
+This is consistent with GPU stalls, for example waiting on memory,
+but busy cycles cannot distinguish those stalls from useful computation.
+CPU use was low throughout. GT0 reported PL1 and PL4
 limits during the run. Clock and throttle reads are sequential snapshots.
 
 Launches 4 and 5 had similar free GPU memory and 2,151 versus 2,260
