@@ -1,6 +1,11 @@
 # Muse Glimmer 1.5: tune Unsloth before long coding runs
 
-**Design for review. Wait for explicit execution approval.** This is a
+**Interrupted at the short-screen cutoff, 2026-12-22.** See the
+[results and audit](RESULT.md). All seven draft policies completed at
+4K, but the microbatch comparison did not finish. No final configuration
+was selected. The approved protocol below is preserved for review.
+
+This is a
 Lunar Lake side measurement, not formal S1, an arena run or a daily
 configuration change. Use only the existing private build and verified
 files. No installation, model downloads, AtomicChat reruns or merges.
