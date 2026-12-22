@@ -1,6 +1,10 @@
 # Muse Glimmer 1.5 30B: Lunar Lake overnight screen
 
-**Design only, awaiting approval.** No model download, build or inference yet.
+**Completed 2026-12-22.** [Results and deviations](RESULT.md) ·
+[12 runs](cells.jsonl) · [90 requests](requests.jsonl) · [manifest](manifest.json).
+Unsloth DFlash2 passed all six Pi smoke projects. AtomicChat passed the
+streamed tool screen; its conditional Pi projects were not needed.
+The original design below is preserved for comparison with execution.
 Question: can Unsloth UD-Q4_K_XL and AtomicChat RCO reliably edit files through both Pi clients on
 the 32 GB Core Ultra 5 238V, and does DFlash2 help on its Arc 130V?
 This is a bounded text-only side measurement, not S1 or an arena result.
