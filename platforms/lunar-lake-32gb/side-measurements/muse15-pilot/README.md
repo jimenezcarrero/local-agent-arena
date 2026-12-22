@@ -33,6 +33,32 @@ Its cause and performance impact are unresolved. Turn 4 had started
 assistant response. The supervisor stopped Pi and the relay; no normal
 Pi exit status or final task duration was recorded.
 
+### What changed around the stop?
+
+During those 8.61 s, system-wide swap-out rose by 21,592 pages
+(84.34 MiB at 4 KiB/page), swap-in by only 10 pages, and full memory
+pressure stall time by 98.73 ms. Server swap grew by 33.39 MiB.
+Turn 4 began in that interval. The server replaced two checkpoints
+(106.87 and 118.05 MiB) with two 118.05 MiB checkpoints, and its
+resident GPU memory (GTT) grew by 22.03 MiB. Checkpoint replacement
+could have contributed to transient pressure. The samples cannot
+establish which event came first or how swap would affect later turns.
+Across the #120 resume and #121–#123 runs, 1,148 of 1,222 health
+samples recorded server `VmSwap`; all 1,148 were zero.
+
+The laptop also had competing GPU activity. Omarchy's idle monitor
+started the screensaver during turn 3, 35.49 s before swap detection,
+despite the systemd idle inhibitor. During decoding, the server's
+share of GPU compute time fell from 98.58% to 91.76% (change in Xe
+compute cycles divided by change in total cycles over 16 s before
+and 31 s after, excluding the crossing interval). The server's
+three-second decode rates show no clear slowdown: 7.90–10.00 tok/s
+before (two readings) and 8.39–10.83 after (nine readings). One
+reading spanned startup. There is no evidence tying the screensaver
+to the swap.
+
+### Grading and cleanup
+
 The session pairs five tool calls with five results: an initial shell
 call ran pytest (collection ImportError despite no tool-level error),
 then three reads and an edit. No final pytest by Pi. The exception
