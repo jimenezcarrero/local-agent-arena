@@ -2,7 +2,9 @@
 
 **No new configuration qualified.** The seven draft policies completed
 at 4,096 tokens with microbatch 512. The draft gate retained greedy cap 2
-(A = B). The 48-minute cutoff interrupted microbatch 1024. There is no
+(A = B). **Caps 4 and 6 remain inconclusive for end-to-end speed** because
+cold prefill varied sharply between launches. The 48-minute cutoff
+interrupted microbatch 1024. There is no
 microbatch winner, depth validation or final selection. Do not extrapolate
 the 4K measurements to long coding sessions.
 
@@ -30,7 +32,14 @@ H ≤ 1.05 × baseline but failed W ≤ baseline, as did every other
 challenger. Cap 4 had the fastest decode and cached follow-up, yet its
 cold prefill took 5.6 times as long as B. The three cold prefill times
 for cap 4 were 137.92, 138.07 and 137.93 seconds. Its discarded warm-up
-was already similarly slow.
+was already similarly slow. These are failures of the predeclared wall
+guard, not evidence that increasing the cap caused slow prefill.
+
+As a sensitivity check only, replacing each seed's F with B's F
+(`W − F/1000 + F_B/1000` per seed, then median) would put cap 4
+13.05% below B's median W and cap 6 7.73% below. These are **not measured
+speedups**. This calculation assumes the other timings would be unchanged;
+it neither establishes causality nor changes selection.
 
 | Cell | Accepted / proposed | Acceptance | Proposals / generated token | Accepted / generated token |
 |---|---:|---:|---:|---:|
@@ -43,11 +52,32 @@ was already similarly slow.
 | 7 | 582 / 785 | 74.14% | 1.022 | 0.758 |
 
 Each denominator for the last two columns is 768 generated tokens.
+An estimate of decode cost per verification step is summed measured
+`predicted_ms / (generated − accepted)`, using totals over six requests.
+In cell order that gives 261, 317, 250, 529, 516, 676 and 461 ms/step.
+No cap-8 variant met the decode gate even ignoring prefill. Deprioritize
+cap 8 for this workload: the [pinned DFlash2 implementation](https://github.com/ggml-org/llama.cpp/blob/5e6424ef90123734b8e31f952c86c5ff0b709900/common/speculative.cpp#L1741)
+decodes all N+1 positions before applying the confidence cutoff. A higher
+acceptance fraction need not reduce draft computation.
+
 Compared with greedy cap 8 without a cutoff, cells 5, 6 and 7 reduced
 median D by 16.73%, 1.79% and 27.28%, and W by 49.70%, 46.04% and
 52.89%, respectively. **Do not attribute those wall-time differences
 to draft policy alone.** Even at fixed cap 8, median F shifted from
 84.02 s to about 30–31 s across fresh servers. The cause is unresolved.
+
+### Offline launch comparison
+
+The saved startup logs for cap-8 cells 4–7 agreed on device selection,
+offload and buffer sizes. In MiB: GPU target/draft weights 14,225.66 /
+1,784.23, host model buffer 721.43, GPU KV 832 + 97.50 / 50 and GPU
+compute 209.52 / 420.65. Free GPU memory reported at target device
+selection varied (18,988 / 19,036 / 21,300 / 18,921 MiB respectively).
+The slow cell 4 fell between fast cells 5 and 7. Cells 1 and 2 both
+reported 21,300 MiB despite very different prefill times. These readings
+do not explain the split or prove identical physical residency. GPU clock
+readings were not collected; the CPU throttle counter is not a GPU clock.
+
 The three seeds share a server per cell; they do not measure launch-to-
 launch variance. Fixed order, possible thermal drift, small samples,
 multiple comparisons and untested interactions limit inference. Before
@@ -57,7 +87,13 @@ baseline and cap-4 launches to test whether the prefill difference repeats.
 ## Cutoff and missing work
 
 On 2026-12-22 CET the unit started at 09:46:32; the driver's clock
-started at 09:46:33. Setup finished at 09:46:40. Cell 8 (greedy cap 2,
+started at 09:46:33. Setup finished at 09:46:40. Cells 2–4 spent about
+14.12 extra minutes in 4K prefill compared with a reference of 30.752 s
+per request (median cold F of cells 5–7, applied to the three warm-ups
+and nine scored cold prompts). This estimate illustrates why the short
+screen ran out of time; it does not adjust any measurements.
+
+Cell 8 (greedy cap 2,
 microbatch 1024) started at 10:29:16. It completed the warm-up and seed
 101 pair. The server recorded cancellation during seed 102 cold prefill;
 no final timing exists for it. Seed 102 follow-up and both seed 103
