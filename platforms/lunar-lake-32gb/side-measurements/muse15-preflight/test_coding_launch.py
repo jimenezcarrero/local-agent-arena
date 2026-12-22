@@ -1,10 +1,11 @@
 import contextlib
+import errno
 import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from coding_launch import SlowStarts, launch
 from preflight import diagnostic
@@ -99,3 +100,27 @@ class LaunchTest(unittest.TestCase):
             launch(self.session, self.server, self.check, task)
         task.assert_called_once()
         self.assertEqual(self.events, [("start", "1"), ("exit", "1")])
+
+    def test_prefill_failure_preserves_success(self):
+        self.times = iter([26000])
+        with patch("coding_launch.session_prefill", side_effect=OSError(errno.ENOSPC, "full")):
+            self.assertEqual(launch(self.session, self.server, self.check, self.coding), 1)
+        rows = (self.session / "startup/starts.jsonl").read_text().splitlines()
+        self.assertEqual(json.loads(rows[-1])["event"], "prefill-log-error")
+
+    def test_full_disk_preserves_task_outcome_even_if_error_record_fails(self):
+        error = RuntimeError("original task error")
+        for case in ("success", "failure"):
+            with self.subTest(case=case):
+                root = self.session / case
+                root.mkdir()
+                self.times = iter([26000])
+                full = OSError(errno.ENOSPC, "full")
+                with patch("coding_launch.session_prefill", side_effect=full), \
+                     patch("coding_launch.os.fsync", side_effect=[None, None, full, full]):
+                    if case == "success":
+                        self.assertEqual(launch(root, self.server, self.check, self.coding), 1)
+                    else:
+                        with self.assertRaises(RuntimeError) as caught:
+                            launch(root, self.server, self.check, Mock(side_effect=error))
+                        self.assertIs(caught.exception, error)

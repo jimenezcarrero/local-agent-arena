@@ -46,6 +46,10 @@ per new session, before starting the relay or opening the task fixture:
    completed tasks before reporting. Missing offsets are unknown, not
    zero. Never restart mid-task or apply the cold 4K threshold to cached
    turns. Startup speed does not establish stability over hours.
+   If extraction fails, record `prefill-log-error` on a best-effort
+   basis. Neither that failure nor a failed error write may replace a
+   coding result or the task's original exception. Mark missing timing
+   evidence separately. Startup records remain mandatory before coding.
 
 Run `python3 -B -m unittest test_coding_launch` here for offline lifecycle
 tests. This adapter does not replace the safety supervisor. Live coding

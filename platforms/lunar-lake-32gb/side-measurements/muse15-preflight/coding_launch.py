@@ -41,11 +41,21 @@ def launch(session, verified_server, supervise, coding):
     """
     root = Path(session) / "startup"
     root.mkdir(mode=0o700)
-    with (root / "starts.jsonl").open("x") as ledger:
+    # Never leave a failed diagnostic write buffered for a second flush on close.
+    with (root / "starts.jsonl").open("xb", buffering=0) as ledger:
         def record(event, **fields):
-            print(json.dumps(dict(at=time.time(), attempt=number, event=event, **fields)),
-                  file=ledger, flush=True)
+            row = dict(at=time.time(), attempt=number, event=event, **fields)
+            line = (json.dumps(row) + "\n").encode()
+            if ledger.write(line) != len(line):
+                raise OSError("short startup ledger write")
             os.fsync(ledger.fileno())
+
+        def report_error(event, exc, **fields):
+            try:
+                record(event, error=type(exc).__name__, **fields)
+            except Exception:
+                # Preserve the task's result or the original exception on disk failure.
+                pass
 
         for number in (1, 2, 3):
             attempt = root / str(number)
@@ -75,12 +85,15 @@ def launch(session, verified_server, supervise, coding):
                         try:
                             return coding(server, attempt)
                         finally:
-                            session_prefill(attempt, offset)
+                            try:
+                                session_prefill(attempt, offset)
+                            except Exception as exc:
+                                report_error("prefill-log-error", exc)
                     phase = "shutdown"
                 if server.poll() is None:
                     raise RuntimeError("previous server still running")
             except BaseException as exc:
-                record("error", phase=phase, error=type(exc).__name__)
+                report_error("error", exc, phase=phase)
                 raise
         record("exhausted")
         raise SlowStarts("three slow Muse launches; coding not started")
