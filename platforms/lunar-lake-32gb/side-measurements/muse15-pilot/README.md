@@ -1,6 +1,59 @@
 # Muse: one supervised Pi 1.10.0 coding pilot on Lunar Lake
 
-**Design for review. Explicit execution approval required.** Test the
+## Result — 2026-12-22
+
+**Startup and handoff passed. Server swap interrupted the task.** The
+partial edit passed independent grading, but Pi did not finish. This
+is neither a pilot pass nor a timeout. One approved invocation at
+`823b52d`, no retries. [Sanitized measurements](evidence.json).
+
+The first server was ready in 13.06 s. Its seed-100 diagnostic evaluated
+4,096 uncached tokens in 26.117 s (26.121 s client elapsed) and generated
+one token. No replacement or slow-start cancellation was exercised.
+Pi started 47.88 s after unit start on that same verified server.
+Both Vulkan offloads (53/53 and 6/6), template, strength 256, speculative
+slot, sampler and launch settings passed verification.
+
+Three high-effort HTTP 200 completions matched the server timings,
+active slots and session token counts in order. All four coding slots
+showed seed 101 and limit 8,192. No diagnostic cache survived into
+turn 1. No earlier transport failure, retry or restart was observed.
+
+| Turn | Cached | Evaluated | Prompt tok/s | Output | Eval tok/s | Draft accepted/generated |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 0 | 1,859 | 138.75 | 169 | 11.92 | 109/118 |
+| 2 | 1,854 | 504 | 140.98 | 139 | 12.68 | 91/94 |
+| 3 | 2,496 | 1,069 | 136.44 | 446 | 8.98 | 284/322 |
+
+At 103.36 s from Pi start the guard sampled **34,192 KiB server
+VmSwap**, up from zero 8.61 s earlier, with 5.13 GiB still available
+system-wide. The trigger was swap, not sustained low available memory.
+Its cause and performance impact are unresolved. Turn 4 had started
+(4,041 input, 4,010 cached) but has no final timing, relay record or
+assistant response. The supervisor stopped Pi and the relay; no normal
+Pi exit status or final task duration was recorded.
+
+The session pairs five tool calls with five results: an initial shell
+call ran pytest (collection ImportError despite no tool-level error),
+then three reads and an edit. No final pytest by Pi. The exception
+skipped automatic grading, so the first and only independent grade ran
+separately after cleanup, inside the prescribed sandbox within the
+original budget: **7 passed, no skips, exit 0**. Only `textstats.py`
+changed. The original guard and private snapshot checks passed before
+and after grading; grading did not change the tracked fixture.
+
+There were 23 health samples (maximum gap 8.80 s), 145 Xe samples,
+AC and performance throughout sampling, no kernel OOM; `power_src=none`.
+Planned stop was acknowledged; SIGTERM to reap took 0.733 s. A second
+swap detection during shutdown surfaced as the final exception, so
+the unit failed after 152.24 s and final cleanup markers were absent.
+Independent checks found no remaining children, sampler, unit cgroup
+or inhibitor, all three ports free, zero profile holds and the original
+balanced profile restored. Port release latency was not measured.
+
+## Approved design
+
+Test the
 handoff from the [startup guard](https://github.com/jimenezcarrero/local-agent-arena/pull/124)
 to a real coding task on the same server. One Arena 1 fixture, one Pi
 invocation, seed 101. This is an integration pilot, not a scored arena
