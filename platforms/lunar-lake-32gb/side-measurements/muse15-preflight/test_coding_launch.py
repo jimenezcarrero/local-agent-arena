@@ -3,12 +3,74 @@ import errno
 import io
 import json
 from pathlib import Path
+import signal
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
-from coding_launch import SlowStarts, launch
-from preflight import diagnostic
+from coding_launch import SlowStarts, launch, stop_owned
+from preflight import CheckExpired, diagnostic
+
+
+class DeadlineTest(unittest.TestCase):
+    def test_idle_stream_and_pings_cannot_extend_deadline(self):
+        previous = signal.getsignal(signal.SIGALRM)
+        for ping in (True, False):
+            with self.subTest(ping=ping):
+                probes = Mock(SAMPLER={})
+                @contextlib.contextmanager
+                def response():
+                    def lines():
+                        end = time.monotonic() + 2
+                        while time.monotonic() < end:
+                            time.sleep(0.005 if ping else 2)
+                            yield b": ping\n"
+                    yield lines()
+                probes.post.return_value = response()
+                with patch("preflight.CHECK_SECONDS", 0.05):
+                    start = time.monotonic()
+                    with self.assertRaises(CheckExpired):
+                        diagnostic(probes, [1], deadline=True)
+                    elapsed = time.monotonic() - start
+                self.assertGreaterEqual(elapsed, 0.049)
+                self.assertLess(elapsed, 1)
+                self.assertEqual(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+                self.assertEqual(signal.getsignal(signal.SIGALRM), previous)
+
+    def test_completed_and_late_responses(self):
+        for elapsed in (39.99, 40, 40.01):
+            probes = Mock(SAMPLER={})
+            probes.post.return_value = io.BytesIO(b'data: {"stop":true}\n')
+            with patch("preflight.time.monotonic", side_effect=[100, 100 + elapsed]):
+                if elapsed > 40:
+                    with self.assertRaises(CheckExpired):
+                        diagnostic(probes, [1], deadline=True)
+                else:
+                    self.assertAlmostEqual(diagnostic(probes, [1], deadline=True)[1], elapsed)
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+
+    def test_network_timeout_is_not_a_deadline(self):
+        probes = Mock(SAMPLER={})
+        probes.post.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            diagnostic(probes, [1], deadline=True)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+
+    def test_reap_owned_child_including_ignored_term(self):
+        for handler, expected in (("SIG_DFL", "terminated"), ("SIG_IGN", "killed")):
+            code = (f"import signal,time; signal.signal(signal.SIGTERM,signal.{handler}); "
+                    "print('ready',flush=True); time.sleep(10)")
+            with subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE) as child:
+                try:
+                    self.assertEqual(child.stdout.readline(), b"ready\n")
+                    self.assertEqual(stop_owned(child), expected)
+                    self.assertIsNotNone(child.returncode)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
 
 
 class LaunchTest(unittest.TestCase):
@@ -36,6 +98,11 @@ class LaunchTest(unittest.TestCase):
         ms = next(self.times)
         if ms is None:
             raise TimeoutError()
+        if ms == "deadline":
+            server.wait.side_effect = lambda timeout: setattr(server.poll, "return_value", -15)
+            row = dict(label="check-deadline", seed=100, limit_s=40)
+            (attempt / "probe.jsonl").write_text(json.dumps(row) + "\n")
+            return
         row = dict(label="diagnostic", slow=ms > 40000, elapsed=ms / 1000,
                    timings=dict(prompt_ms=ms))
         (attempt / "probe.jsonl").write_text(json.dumps(row) + "\n")
@@ -50,10 +117,28 @@ class LaunchTest(unittest.TestCase):
         return server.pid
 
     def test_third_start_and_session_log(self):
-        self.times = iter([82000, 143000, 30000])
+        self.times = iter(["deadline", "deadline", 30000])
         self.assertEqual(launch(self.session, self.server, self.check, self.coding), 3)
         row = json.loads((self.session / "startup/3/prefill.jsonl").read_text())
         self.assertEqual((row["task"], row["cache_n"], row["tokens_per_s"]), (2, 20, 120))
+        self.assertEqual(self.events, [("start", "1"), ("exit", "1"), ("start", "2"),
+                                       ("exit", "2"), ("start", "3"), ("coding", "3"), ("exit", "3")])
+
+    def test_three_deadlines_never_start_coding(self):
+        self.times = iter(["deadline"] * 3)
+        with self.assertRaises(SlowStarts):
+            launch(self.session, self.server, self.check, self.coding)
+        rows = [json.loads(line) for line in (self.session / "startup/starts.jsonl").read_text().splitlines()]
+        self.assertEqual([r["event"] for r in rows], ["start", "check-deadline", "cancelled"] * 3 + ["exhausted"])
+        self.assertFalse(any("prompt_ms" in r for r in rows))
+        self.assertNotIn("coding", [e[0] for e in self.events])
+
+    def test_failed_reap_aborts_queue(self):
+        self.times = iter(["deadline", 30000])
+        with patch("coding_launch.stop_owned", side_effect=subprocess.TimeoutExpired("wait", 30)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                launch(self.session, self.server, self.check, self.coding)
+        self.assertEqual(self.events, [("start", "1"), ("exit", "1")])
 
     def test_progress_does_not_end_check(self):
         probes = Mock(SAMPLER={})

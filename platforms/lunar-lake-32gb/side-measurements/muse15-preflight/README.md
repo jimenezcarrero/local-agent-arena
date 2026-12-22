@@ -1,5 +1,9 @@
 # Muse: can a one-token 4K startup check detect slow prefill?
 
+**Follow-up for review:** [40-second coding startup deadline](DEADLINE.md).
+This changes `--check-only` for future supervised coding sessions. The
+six-launch experiment and its results below used the original full check.
+
 **Completed 2026-12-22.** [Results and audit](RESULT.md): all six
 classifications agreed, including one slow launch. Candidate for further
 testing only. The approved plan follows.
@@ -31,7 +35,8 @@ per new session, before starting the relay or opening the task fixture:
    deadlines, guards and active-slot checks. Write stdout exclusively to
    `attempt/probe.jsonl`, keep stderr separate and raise on nonzero exit,
    missing evidence or drift. Only the diagnostic runs in this mode.
-3. If prefill exceeds 40,000 ms, close the server and allow **up to two
+3. If prefill exceeds 40,000 ms or the dedicated client reports its
+   40 s elapsed deadline, close the server and allow **up to two
    restarts** (three starts total within the original deadline). Three
    slow results raise `SlowStarts` and leave the task
    unstarted. Infrastructure failures abort immediately. Never retry
@@ -39,7 +44,8 @@ per new session, before starting the relay or opening the task fixture:
    on the **same** process, with the Pi relay on 8080. Keep startup
    requests separate from task counters and account for their time.
 4. Preserve `startup/starts.jsonl` and distinct attempt directories.
-   Count all completed slow and normal checks, first starts separately
+   Count censored deadlines separately from completed slow and normal
+   checks, first starts separately
    from conditional restarts, exhausted sessions and errors. Report
    startup costs even for tasks that never start. An existing session
    cannot silently overwrite evidence or reset the restart allowance.
