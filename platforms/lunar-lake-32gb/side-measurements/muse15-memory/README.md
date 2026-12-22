@@ -68,6 +68,25 @@ notification. Child groups, sampler, unit cgroup, idle and sleep
 inhibitors and performance holds cleared. The profile discrepancy
 above was detected outside the unit's own cleanup checks.
 
+### Likely cause of the profile change
+
+The installed Omarchy package was based on power-profiles-daemon 0.30.
+Upstream [initializes both profiles to `balanced`](https://gitlab.freedesktop.org/upower/power-profiles-daemon/-/blob/0.30/src/power-profiles-daemon.c#L2089-L2090).
+After reboot, [loading saved state](https://gitlab.freedesktop.org/upower/power-profiles-daemon/-/blob/0.30/src/power-profiles-daemon.c#L507)
+can restore `active_profile` to `performance` while `selected_profile`
+stays `balanced`. [Requesting the already active profile](https://gitlab.freedesktop.org/upower/power-profiles-daemon/-/blob/0.30/src/power-profiles-daemon.c#L682-L696)
+returns before updating the selection. When the [last hold ends](https://gitlab.freedesktop.org/upower/power-profiles-daemon/-/blob/0.30/src/power-profiles-daemon.c#L783-L786),
+the daemon can therefore switch to `balanced`. Hold-driven changes
+[are not saved](https://gitlab.freedesktop.org/upower/power-profiles-daemon/-/blob/0.30/src/power-profiles-daemon.c#L605-L607),
+consistent with the saved profile still reading `performance` at review.
+We did not observe the internal selection or reproduce the transition.
+The cleanup result stands.
+
+For future runs, verify that `powerprofilesctl launch` has exited and
+no holds remain, then explicitly restore and verify the recorded initial
+profile from outside the wrapper. If another hold exists, report the
+conflict instead of overriding it.
+
 [Run and turn evidence](evidence.json) · [Memory](memory.jsonl) ·
 [Xe](xe.jsonl). Sample times and phase marks are seconds relative to
 the server launch mark. Xe rows report GT0 frequency, throttle flag
