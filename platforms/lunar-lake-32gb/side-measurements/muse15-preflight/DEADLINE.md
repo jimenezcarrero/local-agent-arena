@@ -42,11 +42,15 @@ It does not establish a general recovery rate.
   timeouts, client failures, unsafe conditions and unexpected exits as
   infrastructure errors. An external timeout is not a local alarm.
 - Log the deadline before stopping the **owned server process** via
-  SIGTERM. Allow 3 s, then SIGKILL and up to 5 s to reap. Record the
+  SIGTERM. Allow 3 s, then SIGKILL and up to 30 s to reap. Record the
   shutdown method. The context manager must tolerate an already reaped
   child, finish teardown and verify free ports before the next start.
   A failed reap aborts the queue. The deadline bounds the client check,
   not the time to a new ready server.
+- For the live pilot, notify the safety monitor of an intentional stop
+  before signaling that specific child. Keep unexpected exits fatal.
+  Record monotonic time from the first signal through confirmed exit
+  separately from subsequent cleanup, including whether SIGKILL was needed.
 - Keep each attempt's evidence. At most three starts within the same
   budget; if exhausted leave the task unstarted. Only a completed normal
   check hands its server to coding. No mid-task restarts or retries.

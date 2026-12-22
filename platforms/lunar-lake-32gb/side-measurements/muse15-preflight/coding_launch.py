@@ -22,7 +22,7 @@ def stop_owned(server):
         return "terminated"
     except subprocess.TimeoutExpired:
         server.kill()
-        server.wait(timeout=5)
+        server.wait(timeout=30)
         return "killed"
 
 

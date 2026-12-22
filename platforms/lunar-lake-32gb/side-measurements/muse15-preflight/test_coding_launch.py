@@ -135,7 +135,7 @@ class LaunchTest(unittest.TestCase):
 
     def test_failed_reap_aborts_queue(self):
         self.times = iter(["deadline", 30000])
-        with patch("coding_launch.stop_owned", side_effect=subprocess.TimeoutExpired("wait", 5)):
+        with patch("coding_launch.stop_owned", side_effect=subprocess.TimeoutExpired("wait", 30)):
             with self.assertRaises(subprocess.TimeoutExpired):
                 launch(self.session, self.server, self.check, self.coding)
         self.assertEqual(self.events, [("start", "1"), ("exit", "1")])
