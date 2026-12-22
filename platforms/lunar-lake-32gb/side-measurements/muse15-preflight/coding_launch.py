@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -9,11 +10,29 @@ from preflight import slow
 
 
 class SlowStarts(RuntimeError):
-    """Both verified servers exceeded the prefill limit; no coding task ran."""
+    """Three verified servers exceeded the prefill limit; no coding task ran."""
+
+
+def session_prefill(attempt, offset):
+    """Extract completed coding prefills from the private log, excluding startup."""
+    pattern = re.compile(rb"task (\d+) \|\s+prompt eval time =\s*([\d.]+) ms /\s*(\d+) tokens")
+    cache = {}
+    with (attempt / "server.log").open("rb") as log, (attempt / "prefill.jsonl").open("x") as out:
+        log.seek(offset)
+        for line in log:
+            hit = re.search(rb"task (\d+) \| cached n_tokens = (\d+)", line)
+            if hit:
+                cache.setdefault(int(hit[1]), int(hit[2]))
+            timing = pattern.search(line)
+            if timing:
+                task, ms, tokens = int(timing[1]), float(timing[2]), int(timing[3])
+                print(json.dumps(dict(task=task, prompt_ms=ms, prompt_n=tokens,
+                                      cache_n=cache.get(task),
+                                      tokens_per_s=1000 * tokens / ms if ms > 0 else None)), file=out)
 
 
 def launch(session, verified_server, supervise, coding):
-    """Own up to two serial server contexts. Never retry a coding task.
+    """Own up to three serial server contexts. Never retry a coding task.
 
     verified_server(attempt) yields a ready owned Popen on 8081 and reaps it
     on exit. supervise(server, argv, attempt) runs a monitored child to
@@ -28,7 +47,7 @@ def launch(session, verified_server, supervise, coding):
                   file=ledger, flush=True)
             os.fsync(ledger.fileno())
 
-        for number in (1, 2):
+        for number in (1, 2, 3):
             attempt = root / str(number)
             attempt.mkdir(mode=0o700)
             record("start")
@@ -52,7 +71,11 @@ def launch(session, verified_server, supervise, coding):
                            wall_s=result["elapsed"])
                     if not flagged:
                         phase = "coding"
-                        return coding(server, attempt)
+                        offset = (attempt / "server.log").stat().st_size
+                        try:
+                            return coding(server, attempt)
+                        finally:
+                            session_prefill(attempt, offset)
                     phase = "shutdown"
                 if server.poll() is None:
                     raise RuntimeError("previous server still running")
@@ -60,4 +83,4 @@ def launch(session, verified_server, supervise, coding):
                 record("error", phase=phase, error=type(exc).__name__)
                 raise
         record("exhausted")
-        raise SlowStarts("two slow Muse launches; coding not started")
+        raise SlowStarts("three slow Muse launches; coding not started")

@@ -29,6 +29,25 @@ def replay(directory):
                               cold_slow=flags, complete=len(cold) == 3 and len(rows) == 7)))
 
 
+def diagnostic(probes, ids):
+    start = time.monotonic()
+    with probes.post("/completion", prompt=ids, seed=100, n_predict=1,
+                     cache_prompt=False, ignore_eos=True, stream=True,
+                     return_progress=True, **probes.SAMPLER) as response:
+        for line in response:
+            if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+                continue
+            event = json.loads(line[5:])
+            elapsed = time.monotonic() - start
+            if "prompt_progress" in event:
+                progress = event["prompt_progress"]
+                probes.emit(label="progress", elapsed=elapsed,
+                            **{k: progress[k] for k in ("processed", "total", "cache", "time_ms")})
+            if event.get("stop"):
+                return event, elapsed
+    raise ValueError("missing final diagnostic event")
+
+
 def probe(log, pid, port, check_only):
     sys.path.insert(0, str(TUNING))
     import tune
@@ -45,11 +64,7 @@ def probe(log, pid, port, check_only):
                 (TUNING / "requests.jsonl").read_text().splitlines()[:2]]
     if hashlib.sha256(json.dumps(ids).encode()).hexdigest() != expected[0] or len(ids) != 4096:
         raise ValueError("input drift")
-    start = time.monotonic()
-    with probes.post("/completion", prompt=ids, seed=100, n_predict=1,
-                     cache_prompt=False, ignore_eos=True, stream=False, **probes.SAMPLER) as response:
-        event = json.load(response)
-    elapsed = time.monotonic() - start
+    event, elapsed = diagnostic(probes, ids)
     t = event["timings"]
     if (event.get("truncated") or not event.get("stop") or t["prompt_n"] != 4096
             or t["cache_n"] != 0 or t["predicted_n"] != 1):
