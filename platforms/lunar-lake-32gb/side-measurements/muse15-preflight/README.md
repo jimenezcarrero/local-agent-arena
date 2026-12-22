@@ -1,6 +1,10 @@
 # Muse: can a one-token 4K startup check detect slow prefill?
 
-**Design for review. Wait for execution approval.** Lunar Lake 32 GB,
+**Completed 2026-12-22.** [Results and audit](RESULT.md): all six
+classifications agreed, including one slow launch. Candidate for further
+testing only. The approved plan follows.
+
+Lunar Lake 32 GB,
 Unsloth Glimmer 1.5, greedy DFlash2 cap 2 / microbatch 512. Test a
 startup check for long sessions in isolation. The coding-run launcher
 below is staged for later approval. The six-launch validation does not
