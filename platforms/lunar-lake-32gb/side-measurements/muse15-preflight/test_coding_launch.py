@@ -140,6 +140,29 @@ class LaunchTest(unittest.TestCase):
                 launch(self.session, self.server, self.check, self.coding)
         self.assertEqual(self.events, [("start", "1"), ("exit", "1")])
 
+    def test_planned_stop_precedes_signal_and_times_reap(self):
+        self.times = iter(["deadline", 26000])
+
+        def notify(server, attempt):
+            server.terminate.assert_not_called()
+            self.events.append(("planned", attempt.name))
+
+        with patch("coding_launch.time.monotonic_ns", side_effect=[100, 230]):
+            launch(self.session, self.server, self.check, self.coding, planned_stop=notify)
+        self.assertEqual(self.events[1:4], [("planned", "1"), ("exit", "1"), ("start", "2")])
+        rows = (self.session / "startup/starts.jsonl").read_text().splitlines()
+        self.assertEqual(json.loads(rows[2])["shutdown_ns"], 130)
+
+    def test_exit_before_planned_signal_is_fatal(self):
+        self.times = iter(["deadline", 26000])
+
+        def lost(server, attempt):
+            server.poll.return_value = 1
+
+        with self.assertRaisesRegex(RuntimeError, "exited before cancellation"):
+            launch(self.session, self.server, self.check, self.coding, planned_stop=lost)
+        self.assertEqual(self.events, [("start", "1"), ("exit", "1")])
+
     def test_progress_does_not_end_check(self):
         probes = Mock(SAMPLER={})
         progress = dict(processed=2048, total=4096, cache=0, time_ms=70000)
