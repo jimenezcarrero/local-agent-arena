@@ -1,6 +1,10 @@
 # Muse Glimmer 1.5: does slow prefill recur across fresh Vulkan launches?
 
-**Design for review; execution requires separate approval.** In
+**Completed 2026-12-22.** [Results and audit](RESULT.md): retain cap 2.
+Slow prefill recurred at cap 2 despite high clocks and GPU activity.
+The approved design follows.
+
+In
 [PR #121](https://github.com/jimenezcarrero/local-agent-arena/pull/121),
 cap 4 took 33.4% less decode time than cap 2 but 5.6× as long to prefill.
 Even at fixed cap 8, 4K prefill varied from 30 to 84 seconds across
