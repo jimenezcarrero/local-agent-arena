@@ -45,15 +45,20 @@ timings, full cold prefill, positive reuse and draft proposals, cache +
 prompt counts, acceptance, stops and replay against logs. Record startup
 free GPU memory at both reports, buffer sizes, offload and warnings.
 
-## Clock evidence
+## Clock, activity and memory evidence
 
-Start `python3 -B clocks.py` before each server, writing private JSONL
-until shutdown. Sample both Xe domains once per second, including idle
+Start `python3 -B clocks.py --pid-file "$CELL/server.pid"` before each
+server, writing private JSONL until shutdown. Atomically publish the
+child PID immediately after spawning it. Sample both Xe domains once
+per second, including idle
 zeros. Keep actual (`act_freq`) distinct from requested (`cur_freq`) MHz,
 limits and throttle flags/reasons. These reads are sequential, not atomic.
-Check the sampler before launch and throughout. Timestamp completion
-request submission and final response using the same monotonic clock in
-the private driver around the unchanged probe calls. Record task IDs.
+Check the sampler before launch and throughout. Have a dedicated reader
+drain the unchanged probe's flushed stdout pipe. Timestamp each result
+line on arrival with `time.monotonic_ns()` before parsing or writing it.
+Estimate submission by subtracting `elapsed` in matching units. Receipt
+includes small serialization and pipe delays; record task IDs and
+cross-check against server order and durations.
 
 For warm-up and each measured cold request report a **prefill estimate**
 from samples wholly inside `[submission + 1 s, submission + prompt_ms
@@ -66,6 +71,25 @@ gaps over 3 s during inference or fewer than ten samples in any cold
 prefill window as infrastructure interruptions. Compare slow and normal
 launches within each cap where possible; clock association alone cannot
 establish cause. If all launches are alike the split remains unexplained.
+
+For the same windows, difference server user + system CPU ticks from
+`/proc/PID/stat` and divide by ticks/second and elapsed seconds to give
+mean cores used. Capture every server `drm-cycles-*` and
+`drm-total-cycles-*` via fdinfo once per second, deduplicating by
+`drm-client-id` within this single-GPU process. For each engine and
+continuing client, report summed busy deltas / summed total deltas over
+adjacent samples in the window. Report missing denominators as unavailable,
+not zero; retain raw deltas. Flag counter resets, zero denominators and
+client changes; exclude those intervals from ratios. Do not equate
+activity with clock rate or sum percentages across engines. Require CPU
+and DRM busy counter coverage during inference. Keep client IDs private.
+
+Call `clocks.memory_snapshot()` immediately before spawning and again at
+readiness. Compare `/proc/buddyinfo` free block counts by zone and order
+(block bytes = page size × 2^order) and `/proc/vmstat` `compact_*`
+deltas. These are system-wide; fragmentation is a hypothesis. Record
+the `DFlash target features via ...` startup path per launch. All eight
+saved #121 logs reported device buffer, including the slow launches.
 
 ## Analysis fixed before execution
 
@@ -86,13 +110,17 @@ establish cause. If all launches are alike the split remains unexplained.
   Even a pass is only a candidate for later validation. A slow launch
   may itself be cap-dependent; report the all-block result alongside
   the conditional one and make no general speed claim. Seeds within
-  a launch are not independent launch replicates.
+  a launch are not independent launch replicates. Report D descriptively
+  for all six launches regardless of flag. **No cap decision is a valid
+  outcome.** If the historical 4/8 slow rate held independently, the
+  probability of two or more normal blocks would be only 15.625%.
 
 ## Limits and cleanup
 
-Estimate 21–65 minutes from observed cells. Proposed hard limit **75
+Estimate 21–66 minutes from observed cells (3 × 641 s + 3 × an
+estimated 669 s ≈ 65.5 min if all slow). Proposed hard limit **90
 minutes** from unit start: setup by minute 5, inference ends at minute
-70, cleanup by 75. At cutoff terminate owned children and preserve
+85, cleanup by 90. At cutoff terminate owned children and preserve
 partials. No retries, resume or ranking incomplete runs.
 
 Require AC, temporary performance hold and sleep inhibitor, free ports
