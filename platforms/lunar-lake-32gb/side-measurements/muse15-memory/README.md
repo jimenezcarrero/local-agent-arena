@@ -12,21 +12,30 @@ compare Pi versions or establish the cause of swap.
 Use `guard.py` on each live server. Confirm 4 KiB pages. Record a
 baseline immediately after spawn, then sample every 8 s and at phase
 boundaries (10 s maximum gap). Include the diagnostic and handoff.
-Start each server with zero assumed initial server swap and use its
-first system counter as baseline. Log every nonzero `VmSwap`; stop
+Pass `time.monotonic_ns()` to `Guard.sample` with each observation.
+Use the first reading as the baseline for swap growth and page-ins.
+Count it for low memory. Advance the low-memory and growth counters
+only when at least 5 s have elapsed since the last counted reading.
+Compare growth to that reading. Extra observations do not reset those
+counters or the page-in baseline. Check the absolute limit, accumulated
+page-ins, counter validity and gap since the preceding **raw** reading
+on every call. Keep the 8 s timer independent of phase boundaries and
+use a supervisor watchdog for a missing next sample (the guard can
+only detect a late arrival). Log every nonzero `VmSwap`; stop
 inference on the first of:
 
 | Signal | Stop condition |
 |---|---|
-| Available memory | Below 1 GiB twice consecutively |
+| Available memory | Below 1 GiB on two consecutive counted readings |
 | Server `VmSwap` | At least 64 MiB once |
-| Server `VmSwap` growth | At least 4 MiB in each of two consecutive intervals |
-| System `pswpin` | At least 4,096 pages (16 MiB) in one interval, even if server swap is zero |
-| Evidence | Invalid or missing live sample, decreasing counter or missed deadline |
+| Server `VmSwap` growth | At least 4 MiB in each of three consecutive counted intervals |
+| System `pswpin` | At least 4,096 pages (16 MiB) since the last counted reading, even if server swap is zero |
+| Evidence | Invalid or missing live sample, decreasing page counter, non-increasing timestamp or gap over 10 s |
 
 These are conservative pilot choices, not validated performance limits.
 64 MiB allows less than twice the #125 spike; repeated smaller increases
-can stop earlier. The absolute cap bounds gradual accumulation below
+can stop earlier. Three intervals allow one burst split across two
+regular intervals. The absolute cap bounds gradual accumulation below
 4 MiB per interval. System page-ins can come from unrelated processes
 and trigger a conservative stop. Keep the existing headroom, readiness,
 OOM, AC, profile, disk, server and configuration checks. A memory stop
@@ -35,7 +44,17 @@ ends the pilot; it never authorizes a replacement launch.
 Offline replay of all 20 server samples from #125 reaches the final
 33.39 MiB observation without a stop. Only ten pages came in during
 that interval. There is no subsequent sample to predict completion.
-Seven guard tests and 16 existing launcher tests passed offline:
+Replaying the revised rule on 33 saved server runs (#120 resume,
+#121–#123 and #125) using recorded elapsed wall time as a proxy for
+monotonic time, 31 had no stop and two #120 runs hit the new sampling
+deadline (longest gap 11.82 s). Neither stopped for a memory limit.
+These are retrospective checks; they do not change the original results.
+
+Offline checks: 10 guard tests, five simulated idle tests and 16
+existing launcher tests. The installed Omarchy screensaver service
+also accepted and released the hold on a separate test session bus
+using its published inhibitor list. Live shell integration still needs
+the attended check below.
 
 ```sh
 # From platforms/lunar-lake-32gb/side-measurements
@@ -51,17 +70,22 @@ python3 -B -m unittest discover -s muse15-preflight
   holds and at most 256 MiB system swap used. Record uptime, swap
   devices by type, initial power profile and swap usage. If ineligible,
   defer; do not clear caches, cycle swap or close user applications.
-- The owner must be present in a secure location. Temporarily using
-  Omarchy Stay Awake suppresses **automatic locking as well as the
-  screensaver**. Save `omarchy-toggle-idle status` and confirm
-  `omarchy-shell idle status` agrees and has loaded state. Install an
-  independent systemd `ExecStopPost` restoration step before any change.
-  If needed, use `omarchy-toggle-idle stay-awake` and verify
-  `stayAwake=true` with no screensaver or lock running. Retain the
-  systemd inhibitor. Monitor shell state and journal events; abort on
-  screensaver, lock or loss of Stay Awake. Restore `allow-idle` only
-  if this unit enabled Stay Awake. Verify original state on all exits.
-  If interrupted by power loss, check and restore at next login.
+- The owner must be present in a secure location. The temporary
+  `org.freedesktop.ScreenSaver.Inhibit` hold suppresses **automatic
+  locking as well as the screensaver**. Never change saved Stay Awake.
+  Keep the systemd sleep/idle inhibitor. After approval, before launching
+  a server, exercise `with idle_hold.hold() as check: check()` once
+  against the real shell. Require the exact new entry in `appInhibitors`
+  from `omarchy-shell idle status` and its disappearance on disconnect.
+  Defer on failure; no fallback to changing preferences.
+- Wrap the full supervised run through grading in a second `hold()`.
+  Keep its private session bus connection open and call `check()` at
+  each health check and handoff. Abort on service replacement, missing
+  entry, changed Stay Awake state, failed status check, screensaver
+  or lock. Also inspect shell journal events for intervening activity.
+  Closing the connection releases only this hold, including on process
+  death. Confirm release and unchanged saved state independently on exit;
+  preserve any exception notes as secondary cleanup evidence.
 - Use a new private root, umask 077, detached source at
   `7c20781d6098601c69fa41de3960da6e666e9274`, clean reviewed guard
   checkout, pinned #125 build, models, Pi, bridge and existing venv.
