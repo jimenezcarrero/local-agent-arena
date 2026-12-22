@@ -7,18 +7,21 @@ files. No installation, model downloads, AtomicChat reruns or merges.
 
 ## Decision
 
-Can a larger DFlash2 cap or microbatch reduce time on **both** short
+Can a different DFlash2 policy or microbatch reduce time on **both** short
 and deep code requests without losing tool reliability or memory headroom?
 [PR #120](https://github.com/jimenezcarrero/local-agent-arena/pull/120)
 found 61.43 s per short pair with cap 2 versus 77.55 s plain. The six
 repeats of one Pi smoke task accepted 1,675/1,866 proposals, but only
 covered 1,876–2,417 prompt tokens. Larger caps may cost more to verify.
-Measure end-to-end wall time, not just acceptance or peak decode.
+Decode accounted for 66% of measured Pi server time. At 32K, a cold
+prefill could instead take ~243 s at 135 tok/s, versus ~29 s decoding
+the pair. A 5% pair-time gate would require nearly doubling decode speed.
+Score drafting on decode, microbatch on prefill, and guard wall time.
 
 Baseline B = cap 2, ubatch 512, context 65,536, F16 KV. Measure B again;
-historical numbers are planning inputs only. Change one knob per stage.
+historical numbers are planning inputs only. Separate draft and batch effects.
 Reserve Q8 KV for a separate review if memory actually limits the winner:
-the previous 65K target KV buffers totaled only 929.5 MiB. Keep sampling
+the previous 65K target KV buffers totaled only 929.5 MiB. Keep target sampling
 and reasoning fixed. A winner is a candidate for later Pi/arena validation,
 not evidence of better coding quality.
 
@@ -33,14 +36,15 @@ Unsloth `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, matching
 libraries, `muse15-screen/probes.py`, `suite/tools/probe_toolcalls.py`
 and target template. `llama/` is the clean pinned llama.cpp source at
 `5e6424ef90123734b8e31f952c86c5ff0b709900`. Verify `tune.py` SHA-256
-`d37f324f333bc40aac0857495186e508540687835c8d9b107bd968fbb49dd9ef`.
+`d1bd78fe84183143a6c429fcfa65fd4a8087c3205d5096a5ee2c5f6397d6eaf9`.
 Record driver hash, Mesa, Vulkan budget, AC and initial power profile.
 Reuse the audited embedded sampling record for these identical weights.
 Parallelize independent setup checks and offline analysis where safe;
 serialize inference, with no background transfers, builds or bulk hashing.
 
 Launch one fresh server per cell, with fresh exclusive logs. Substitute
-`C`, `U`, `N` from the schedule. Set two inference and batch threads
+`C`, `U`, `N`, `P` (literal `0.0`, `0.5` or `0.7`) and `S` (draft
+sampling mode) from the schedule. Set two inference and batch threads
 explicitly to reproduce the effective #120 server settings (not the
 four-thread formal S1 profile).
 
@@ -50,7 +54,8 @@ four-thread formal S1 profile).
   --metrics --jinja --fit off -ngl all --spec-draft-ngl all -fa on \
   -ctk f16 -ctv f16 -np 1 -t 2 -tb 2 -c "$C" -b 2048 -ub "$U" \
   --cache-ram 0 --ctx-checkpoints 4 -lv 4 --spec-type draft-dflash2 \
-  --spec-draft-n-max "$N" --chat-template-kwargs '{"reasoning_effort":"high"}' \
+  --spec-draft-n-max "$N" --spec-draft-p-min "$P" --spec-draft-sampling "$S" \
+  --chat-template-kwargs '{"reasoning_effort":"high"}' \
   --temp 1 --top-p 0.95 --top-k 64 --min-p 0 --repeat-penalty 1 \
   --presence-penalty 0 --frequency-penalty 0
 ```
@@ -65,59 +70,99 @@ Keep stdout JSONL and stderr private per cell. From the private root:
 
 ```sh
 /usr/bin/python3 -B "$TUNING/tune.py" "$STAGE" --server-log "$LOG" \
-  --cap "$N" --ubatch "$U" --depth "$DEPTH"
+  --cap "$N" --ubatch "$U" --depth "$DEPTH" --pid "$PID" \
+  --p-min "$P" --sampling "$S"
 ```
 
 `TUNING` points at this directory in the reviewed checkout. Use `speed`
 at the stated depth; `tools` and `load` use the default depth argument
 4096, ignored for those modes. Only `load` uses C=131072; all other
-cells use C=65536.
+cells use C=65536. PID is the verified listening server. Clear inherited
+`LLAMA_ARG_*` overrides. Require exact launch argv, constructor n_max,
+n_min=0 and p_min, and positive proposals. The constructor does not log
+sampling mode: report it as argv-verified, not a measured rejection count.
+The [pinned server](https://github.com/ggml-org/llama.cpp/blob/5e6424ef90123734b8e31f952c86c5ff0b709900/tools/server/server-context.cpp#L5359)
+can use rejection at positive target temperature when draft distributions
+are supplied. Flag any fallback or warning for audit before selection.
 
 ## Schedule and gates
 
-Hard limit **120 minutes** including setup and audit. Cumulative cutoffs
-from launch: 5 setup, 35 short screen, 90 depth checks, 112 tools,
-115 optional load, 120 cleanup. Unused time carries forward. Planning
-estimate: six short cells at ~4 min each, six pairs per depth at
-~150/275 s including cold prefill, plus starts and warm-ups, ~15 min
-tools. Slower kernels may exhaust the budget. At a cutoff terminate
+Proposed hard limit **160 minutes**, increased from 120 for review.
+Cumulative cutoffs from launch: 5 setup, 48 short screen, 128 depth
+checks, 150 tools, 153 optional load, 160 cleanup. Unused time carries
+forward. Nine short cells at ~4–4.5 min; at most nine pairs per deep
+depth at ~150/275 s plus six starts and warm-ups (~70–75 min total);
+~15 min tools. Slower kernels may exhaust the budget. At a cutoff terminate
 the active cell, preserve partial work, skip dependent stages and audit.
 Never rank an incomplete required comparison.
 
-1. **Draft cap.** At U=512, run N=2, 6, 4, 8 in that order. One
-   excluded 256-token warm-up (seed 100) and three cold/follow pairs
-   (101/102/103) per cell. Reuse #120's exact 4096-token code prefixes
-   and fixed 128-token extensions; match all seven input hashes to
-   `muse15-screen/requests.jsonl` for `speed-unsloth-2`. Each request
-   generates 128 tokens. Score = median of three sums of cold and
-   follow-up wall seconds. Keep B unless a larger cap cuts its score
-   by ≥5% and wins ≥2/3 matched pairs. Among qualifying caps choose
-   lowest score, breaking exact ties toward smaller cap.
-2. **Microbatch.** At the retained cap run U=1024 then 2048. Reuse
-   that cap's U=512 result from step 1. Apply the same 5% and 2/3 rule
-   against U=512, ties toward smaller U. No grid search; acknowledge
-   order, thermal drift and untested interactions. If B remains, skip
-   the duplicate finalist and characterize B alone at depth.
-3. **Depth.** Run B then finalist at 16,384, reverse at 32,768.
+For every speed cell first discard one **4096-token cold generation**
+(seed 100, first 4096 IDs of `llama/src/llama-context.cpp`, no special
+tokens, separate from both measured corpora). Require its hash to match
+across cells. Then run three cold/follow pairs (101/102/103). Each request
+generates 128 tokens. For each seed compute:
+
+- D = sum of cold and follow `predicted_ms` (fixed 256 generated tokens).
+- F = cold `prompt_ms` only; W = sum of both client wall times; H =
+  follow-up wall time including any replay.
+
+An improvement requires ≥5% lower **median** of the named metric and a
+strict win on ≥2/3 matched seeds for that metric. Every comparison must
+also have median W no higher and median H no more than 5% higher than
+its reference. Use unrounded values, publish all pairs and acknowledge
+thermal drift, small samples, multiple comparisons and untested interactions.
+
+1. **Draft policy at 4096.** At U=512 run greedy P=0.0 with N=2 (B),
+   6, 4, 8 in that order. Next run N=8 greedy P=0.5, N=8 probabilistic
+   P=0.0, N=8 greedy P=0.7. Never mix probabilistic with a confidence
+   cutoff. Match all six measured input hashes to #120 `speed-unsloth-2`
+   (same code prefixes and fixed 128-token extensions). Report each
+   policy variant versus greedy cap 8 to isolate its contribution.
+   Among arms improving D versus B with both wall guards, take lowest
+   median D, ties by listed order. If none qualify retain B. Call the
+   retained draft policy at U=512 **A**.
+2. **Microbatch at 4096.** Hold A's N/P/S fixed and run U=1024 then
+   2048. Against A require improvement in F, both wall guards, and ≤5%
+   median D regression. Choose lowest eligible median F, ties toward
+   smaller U. If neither qualifies use A. Call this finalist **X**.
+   Require both wall guards for X vs B as well.
+3. **Depth.** Run B, A, X at 16,384, reverse at 32,768. Deduplicate
+   identical configurations before reversing. This keeps the U=512
+   control when both knobs change. If A=X=B characterize B alone.
    One server per configuration per depth, same warm-up and seeds.
    Tokenize the pinned `common/arg.cpp`, `tools/server/server-context.cpp`
    and `common/speculative.cpp` joined by newlines without special tokens.
    Use starts 0, 32896 and 65792, same prefix at both depths per seed.
    Match corpus and input hashes between arms. Keep the 128-token
-   extension and output length. Require ≥5% lower median pair time
-   and ≥2/3 pair wins versus B **at each depth**, plus ≥5% and ≥2/3
-   against B at 4096. Reject if median follow-up wall time regresses
-   by >5% at either deep point. If inconclusive keep B; no substitution.
+   extension and output length. At **each** depth repeat the same
+   gates for each changed component: A vs B on D, X vs A on F with
+   the D guard, plus both wall guards on every comparison including
+   X vs B. When A differs from B also require X to improve D vs B at
+   all three depths so a prefill gain cannot hide a decode loss. If
+   any required check fails or is inconclusive retain B; no substitution.
 4. **Reliability.** Only a new finalist passing step 3 runs the pinned
    #120 `tools` workload: ten streamed exact edits and three simulated
    receipt loops, seed 101, high effort, 4096 output limit. Require
    10/10 and 3/3, exact arguments, nonempty IDs, correct finish reasons
    and receipts, no stream defects or truncation. No tool execution.
    Failure retains B. Cite B's previous tool result as historical only.
-5. **Capacity.** If ≥3 minutes remain before minute 115, load the
+5. **Capacity.** If ≥3 minutes remain before minute 153, load the
    retained configuration at 131072 and verify settings, health,
    buffers and 60 s idle telemetry. Limit startup here to 90 s.
    A capacity miss does not invalidate 65K. No 131K speed claim.
+
+## Why these optimizations
+
+The [DFlash2 selector](https://github.com/ggml-org/llama.cpp/blob/5e6424ef90123734b8e31f952c86c5ff0b709900/common/speculative.cpp#L1740)
+decodes N+1 positions before applying the confidence cutoff. A cutoff
+can save target verification, not that draft pass. Report total proposed
+and accepted tokens per generated token as well as acceptance percentage:
+shorter drafts can inflate the latter. Probabilistic sampling can change
+the output trajectory at the same seed; measure speed, not token identity.
+Defer `ngram-mod,draft-dflash2` to a repeat-edit workload with explicit
+per-method verification; repeated synthetic code could flatter n-grams.
+The pinned DFlash2 path disables backend draft sampling internally.
+Separate draft microbatch is a memory fallback, not part of this comparison.
 
 ## Validity, stops and reporting
 
