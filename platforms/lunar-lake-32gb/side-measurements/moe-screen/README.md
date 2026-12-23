@@ -195,10 +195,10 @@ Requests 1 and 2 generate 32 tokens instead of 128; every other check in the cli
 
 ## Second live check (proposed, not approved)
 
-The first live check stopped while Qwen4 was loading, with its GPU memory being swapped out. Two causes are possible: memory the GPU driver kept after Inkling exited, or our own `--load-mode mmap` for Qwen4 and Swift. This check repeats the first one with the same requests, 15-minute ceiling, shared budget and rules, except:
+The first live check stopped on server swap while Qwen4 was loading. Two causes are possible: memory the GPU driver kept after Inkling exited, or our own `--load-mode mmap` for Qwen4 and Swift. This check repeats the first one with the same requests, 15-minute ceiling, shared budget and rules, except:
 
 - **Fresh reboot**, started within 30 minutes of boot.
-- **Load mode:** drop `--load-mode mmap` for Qwen4 and Swift, and keep `--lazy-mode on`. The server's default is `auto`, which resolves to `none` for Inkling on this laptop. The pinned source maps the lazy table in any load mode. The table must still be shown as mapped, and the placement check must accept the new buffer names without widening its 1% limits.
+- **Load mode:** drop `--load-mode mmap` for Qwen4 and Swift, and keep `--lazy-mode on`. The server's default is `auto`, which resolves to `none` for Inkling on this laptop. The pinned source maps the lazy table in any load mode. The table must still be shown as mapped, and the placement check must accept the new buffer names without widening its 1% limits. Record the load mode each model actually resolves to.
 - **Order:** Qwen4 without a draft, Inkling with DFlash2, Qwen4 with MTP, Swift with MTP, Cascade.
 - **Between setups:** at least 22 GiB of available plus GPU-reclaimable memory, and at most 1,024 pages swapped in and 1,024 out over 30 seconds. If that is not reached within the next setup's time, the check ends.
 - **Memory log:** available, GPU-reclaimable and GPU-active memory, page cache, swap and the server's GPU memory, all recorded separately and at least every second while a server loads.
