@@ -1,6 +1,6 @@
 # Muse: one supervised Arena 4 run at 65K
 
-**Plan and offline implementation. See the [result of the one approved run](results/README.md).**
+**Plan and offline implementation. See the [result of the one approved run](results/README.md). No further run is approved.**
 
 ## Question
 
