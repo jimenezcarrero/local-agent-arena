@@ -136,6 +136,10 @@ def _buffer_class(name):
     raise Ambiguous("unrecognized backend buffer")
 
 
+def load_modes(text):
+    return re.findall(r"load_tensors: loading model tensors,[^\n]*\(load_mode = ([^)]+)\)", text)
+
+
 def check_log(text, expected):
     """One loader section per target/draft; don't infer a missing section."""
     if re.search(r"cannot be used with preferred buffer type|buffer type overridden|clamping to", text):

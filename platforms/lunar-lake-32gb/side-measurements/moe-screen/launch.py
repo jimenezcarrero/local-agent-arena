@@ -97,13 +97,13 @@ def run(root, revision, *, live_check=False):
                 if watch.poll() is not None or time.monotonic() >= watchdog:
                     raise RuntimeError("power observer did not start")
                 time.sleep(.025)
-            uptime, awake = driver.precheck(root, epoch, live_check=True) if live_check else driver.precheck(root, epoch)
+            uptime, awake = driver.precheck(root, epoch)
             with driver.idle_hold.hold() as check:
                 check()
                 driver.desktop()
             if power.current(state)["stage"] != "before" or time.monotonic() > origin + precheck_seconds:
                 raise RuntimeError("precheck deadline or power baseline drift")
-            if not live_check and not 0 <= driver.boot_uptime() < 1800:
+            if not 0 <= driver.boot_uptime() < 1800:
                 raise RuntimeError("fresh boot window elapsed during precheck")
             command = unit_command(root, state, deadline, epoch, time.monotonic(), live_check=live_check)
             (root / "started").touch(exist_ok=False)

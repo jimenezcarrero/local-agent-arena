@@ -80,6 +80,18 @@ class Decisions(unittest.TestCase):
 
 
 class PlacementTests(unittest.TestCase):
+    def test_auto_load_records_resolved_mode_and_keeps_lazy_setting(self):
+        manifest = {"binary": "placeholder", "paths": {"qwen": "model", "swift": "model"}}
+        for arm in (rules.ARMS[1], rules.ARMS[3]):
+            command = driver.server_command(manifest, arm, 65536, 8081, live_check=True)
+            self.assertNotIn("--load-mode", command)
+            self.assertEqual(command[command.index("--lazy-mode") + 1], "on")
+        self.assertEqual(placement.load_modes(
+            "load_tensors: loading model tensors, this can take a while... (load_mode = none)"), ["none"])
+        # The pinned backend names normal CPU and file-backed buffers separately.
+        self.assertEqual(placement._buffer_class("CPU"), "cpu")
+        self.assertEqual(placement._buffer_class("CPU_Mapped"), "cpu")
+
     def test_table_mapping_checks_live_inode_path_and_pinned_stamp(self):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "table shard"
@@ -421,7 +433,7 @@ class Rehearsal(unittest.TestCase):
                 pass
 
         with tempfile.TemporaryDirectory() as tmp:
-            manifest = {"paths": {}, "totals": {"inkling": {"draft-dflash2": []}}}
+            manifest = {"paths": {}, "totals": {"inkling": {"draft-dflash2": [{}, {}]}}}
             run = driver.Runner(Path(tmp), manifest, Health(), time.monotonic() + 740)
             popen = subprocess.Popen
             start_arm = run.arm
@@ -429,6 +441,9 @@ class Rehearsal(unittest.TestCase):
 
             def start(argv, **kwargs):
                 if argv == ["placeholder-server"]:
+                    kwargs["stdout"].write(b"load_tensors: loading model tensors, (load_mode = none)\n"
+                                           b"load_tensors: loading model tensors, (load_mode = none)\n")
+                    kwargs["stdout"].flush()
                     argv = ["sleep", ".3"]
                 elif any(str(arg).endswith("/client.py") for arg in argv):
                     argv = ["sleep", "60"]
@@ -442,7 +457,8 @@ class Rehearsal(unittest.TestCase):
 
             with (patch.object(run, "arm", side_effect=arm),
                   patch.object(run, "ready"),
-                  patch.object(run, "reset_table", side_effect=[None, False, None, None, None]),
+                  patch.object(run, "recover_check", return_value=True),
+                  patch.object(run, "reset_table", side_effect=[False, None, None, None, None]),
                   patch.object(driver, "server_command", return_value=["placeholder-server"]),
                   patch.object(driver, "free_ports"),
                   patch.object(driver, "signature", return_value={"reasoning": "low"}),
@@ -452,11 +468,42 @@ class Rehearsal(unittest.TestCase):
             first = run.results["inkling-first"]
             self.assertEqual((first["status"], first["step"]), ("failed", "during requests"))
             self.assertIn("server exited", first["reason"])
-            self.assertEqual(attempts[1], ("qwen-plain", False))
+            self.assertEqual(attempts[0], ("qwen-plain", False))
             second = run.results["qwen-plain"]
             self.assertEqual(second["step"], "cache reset")
             self.assertEqual(second["after_reset"], {"status": "failed", "step": "short-follow"})
             self.assertEqual(attempts[-1][0], "cascade")
+            row = json.loads((Path(tmp) / "inkling-first/load-memory.jsonl").read_text().splitlines()[0])
+            self.assertTrue({"available_kib", "gpu_reclaim_kib", "gpu_active_kib", "page_cache_kib",
+                             "swap_used_kib", "server_gtt_kib", "server_swap_kib"} <= row.keys())
+
+    def test_interrupted_setup_keeps_partial_result_and_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            class Health:
+                inputs = {}
+                pid = None
+
+                def sample(self, force=False, *, retiring=None):
+                    pass
+
+            run = driver.Runner(Path(tmp), {"paths": {"table": "unused"}}, Health(), time.monotonic() + 740)
+            with (patch.object(run, "recover_check", return_value=True),
+                  patch.object(run, "reset_table", return_value=True),
+                  patch.object(run, "ready", side_effect=driver.HardStop("server swap limit")),
+                  patch.object(driver, "server_command", return_value=["sleep", "60"]),
+                  patch.object(driver, "free_ports")):
+                with self.assertRaisesRegex(driver.HardStop, "server swap limit"):
+                    run.run_check()
+            partial = run.results["qwen-plain"]
+            self.assertEqual((partial["status"], partial["step"]), ("started", "load"))
+            self.assertEqual(partial["hard_stop"], "server swap limit")
+            self.assertEqual(power.load(Path(tmp) / "qwen-plain/result.json")["step"], "load")
+            self.assertEqual(run.results["inkling-first"]["status"], "not reached")
+
+    def test_precheck_rejects_boot_at_thirty_minutes(self):
+        with patch.object(driver, "boot_uptime", return_value=1800):
+            with self.assertRaisesRegex(driver.HardStop, "fresh boot"):
+                driver.precheck(Path("/unused"), 0)
 
     def test_live_check_exit_and_sample_race_preserve_hard_stop(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -483,10 +530,11 @@ class Rehearsal(unittest.TestCase):
     def test_live_check_minimum_start_reserve(self):
         with tempfile.TemporaryDirectory() as tmp:
             health = type("Health", (), {"sample": lambda self, **_: None, "headroom": 22 * 1024**2})()
-            for budget, first in ((499, "qwen-plain"), (500, "inkling-first")):
+            for budget, first in ((499, "inkling-first"), (500, "qwen-plain")):
                 run = driver.Runner(Path(tmp), {}, health, 100 + budget)
                 with (patch.object(time, "monotonic", return_value=100),
                       patch.object(run, "arm", return_value={"capped_phase": "short-follow"}) as start,
+                      patch.object(run, "recover_check", return_value=True),
                       patch.object(run, "reset_table", return_value=True)):
                     run.run_check()
                 self.assertEqual(start.call_args_list[0].args[0].name, first)
@@ -510,11 +558,13 @@ class Rehearsal(unittest.TestCase):
 
             with (patch.object(time, "monotonic", side_effect=lambda: now),
                   patch.object(run, "arm", side_effect=arm),
+                  patch.object(run, "recover_check", return_value=True),
                   patch.object(run, "reset_table", return_value=True)):
                 run.run_check()
             self.assertEqual([x[2] for x in seen], [340, 380, 420, 460, 500])
             self.assertEqual(seen[3][:2], ("swift", "draft-mtp"))
-            self.assertEqual(run.results["inkling-first"]["status"], "failed")
+            self.assertEqual([x[0] for x in seen], ["qwen-plain", "inkling-first", "qwen-mtp", "swift", "cascade"])
+            self.assertEqual(run.results["qwen-plain"]["status"], "failed")
             self.assertEqual(run.results["cascade"]["status"], "worked")
 
     def test_schedule_runs_both_qwen_arms_and_cascade_after_control(self):
@@ -642,6 +692,32 @@ class Rehearsal(unittest.TestCase):
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_check_waits_for_a_full_recovery_window(self):
+        class Health:
+            headroom = 22 * 1024**2
+            swap_pages = (100, 200)
+
+            def sample(self, force=False):
+                self.last_sample_ns = now * 10**9
+
+            def recovered(self, start_ns, start_pages):
+                return (self.last_sample_ns - start_ns >= 30 * 10**9
+                        and start_pages == self.swap_pages)
+
+        with tempfile.TemporaryDirectory() as root:
+            now = 100
+            run = driver.Runner(Path(root), {}, Health(), 900)
+
+            def advance(deadline):
+                nonlocal now
+                now = deadline
+
+            with (patch.object(time, "monotonic", side_effect=lambda: now),
+                  patch.object(run, "rest_until", side_effect=advance)):
+                self.assertFalse(run.recover_check(130, first=False))
+                self.assertTrue(run.recover_check(161, first=False))
+                self.assertEqual(now, 160)
+
     def test_recovery_swap_limits_in_both_directions_and_headroom(self):
         memory = dict(MemAvailable=22 * 1024**2, SwapTotal=1024, SwapFree=1024)
         counters = [100, 200]

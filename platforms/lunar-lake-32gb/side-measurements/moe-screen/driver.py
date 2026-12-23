@@ -1,5 +1,7 @@
 """Supervised, single-start arm runner. The public entry point is launch.py."""
 from dataclasses import replace
+from collections import deque
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -7,6 +9,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 
@@ -75,10 +78,10 @@ def boot_uptime():
     return float(Path("/proc/uptime").read_text().split()[0])
 
 
-def precheck(root, epoch, *, live_check=False):
+def precheck(root, epoch):
     uptime = boot_uptime()
     memory = meminfo()
-    if (not live_check and not 0 <= uptime < 1800) or os.sysconf("SC_PAGE_SIZE") != 4096:
+    if not 0 <= uptime < 1800 or os.sysconf("SC_PAGE_SIZE") != 4096:
         raise HardStop("fresh boot and expected page size required")
     if memory["SwapTotal"] - memory["SwapFree"] > 256 * 1024:
         raise HardStop("initial swap exceeds limit")
@@ -122,7 +125,7 @@ class Health:
         vmstat = dict(re.findall(r"^(pswpin|pswpout) (\d+)$", Path("/proc/vmstat").read_text(), re.M))
         pages = int(vmstat["pswpin"]), int(vmstat["pswpout"])
         proc = Path("/proc") / str(self.pid) if self.pid is not None else None
-        row = dict(ns=now, phase=self.arm, available_kib=memory["MemAvailable"],
+        row = dict(ns=now, phase=self.arm, **memory_components(memory),
                    swap_free_kib=memory["SwapFree"], swap_in_pages=pages[0], swap_out_pages=pages[1],
                    swap_growth_kib=memory["SwapTotal"] - memory["SwapFree"] - self.initial_swap,
                    teardown=retiring is not None, server_swap_kib=0)
@@ -181,6 +184,55 @@ def server_memory(proc):
     return dict(server_swap_kib=swap, server_gtt_kib=sum(clients.values()))
 
 
+def memory_components(memory):
+    return dict(available_kib=memory["MemAvailable"], gpu_reclaim_kib=memory.get("GPUReclaim"),
+                gpu_active_kib=memory.get("GPUActive"), page_cache_kib=memory.get("Cached"),
+                swap_cached_kib=memory.get("SwapCached"),
+                swap_used_kib=memory["SwapTotal"] - memory["SwapFree"])
+
+
+@contextmanager
+def watch_load(path, process):
+    """Keep load telemetry independent of potentially blocking readiness checks."""
+    stop = threading.Event()
+    errors = []
+
+    def collect():
+        last = None
+        try:
+            while not stop.is_set() and process.poll() is None:
+                now = time.monotonic_ns()
+                try:
+                    row = server_memory(Path("/proc") / str(process.pid))
+                except (OSError, KeyError):
+                    if process.poll() is not None:
+                        return
+                    raise
+                append(path, ns=now, **memory_components(meminfo()), **row)
+                if last is not None and now - last > 10**9:
+                    raise HardStop("load telemetry gap")
+                last = now
+                stop.wait(.5)
+        except Exception as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=collect, daemon=True)
+    thread.start()
+
+    def check():
+        if errors:
+            raise HardStop("load telemetry failed") from errors[0]
+
+    try:
+        yield check
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+        if thread.is_alive():
+            raise HardStop("load telemetry did not stop")
+        check()
+
+
 def read_if_present(path):
     try:
         return path.read_text()
@@ -188,7 +240,7 @@ def read_if_present(path):
         return ""
 
 
-def server_command(manifest, arm, context, port):
+def server_command(manifest, arm, context, port, *, live_check=False):
     paths = manifest["paths"]
     sampling = client.SAMPLERS[arm.model]
     command = [manifest["binary"], "-m", paths[arm.model], "--offline", "--host", "127.0.0.1",
@@ -201,7 +253,9 @@ def server_command(manifest, arm, context, port):
     command += [x for key, value in sampling.items() for x in
                 ("--" + ("temp" if key == "temperature" else key.replace("_", "-")), str(value))]
     if arm.model in ("qwen", "swift"):
-        command += ["--load-mode", "mmap", "--lazy-mode", "on"]
+        command += ["--lazy-mode", "on"]
+        if not live_check:
+            command += ["--load-mode", "mmap"]
     if arm.draft != "none":
         command += ["--spec-draft-n-max", "2", "--spec-draft-ngl", "all", "-ctkd", "f16", "-ctvd", "f16"]
     if arm.draft == "draft-dflash2":
@@ -385,8 +439,9 @@ class Runner:
             self.sample_requests(server, live_check=live_check)
             time.sleep(.075)
 
-    def ready(self, process, deadline):
+    def ready(self, process, deadline, *, check=lambda: None):
         while time.monotonic() < deadline:
+            check()
             if process.poll() is not None:
                 self.health.pid = None
                 self.health.sample(force=True)
@@ -419,7 +474,7 @@ class Runner:
             result["step"] = "load"
         if reset is not None:
             result["cache_reset"] = reset
-        args = server_command(self.manifest, arm, context, self.port)
+        args = server_command(self.manifest, arm, context, self.port, live_check=live_check)
         power.persist(folder / "argv.json", args)
         free_ports()
         pin_paths = self.manifest["paths"]
@@ -428,19 +483,26 @@ class Runner:
                if not k.startswith(("LLAMA_ARG_", "GGML_", "HF_", "LD_", "VK_"))}
         with (folder / "server.log").open("xb") as log:
             process = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=env)
+            if live_check:
+                self.results[arm.name] = result
+                result["status"] = "started"
             self.health.pid = process.pid
             worker = None
             try:
-                self.health.sample(force=True)
-                self.ready(process, min(start + rules.LOAD, work_end))
+                monitor = watch_load(folder / "load-memory.jsonl", process) if live_check else nullcontext(lambda: None)
+                with monitor as check:
+                    self.health.sample(force=True)
+                    self.ready(process, min(start + rules.LOAD, work_end), check=check)
                 self.health.sample(force=True)
                 if live_check:
                     result["step"] = "placement/settings"
                 result["load_s"] = time.monotonic() - start
                 result["load_io"] = client.io_counters(process.pid)
                 expected = self.manifest["totals"][arm.model][arm.draft]
-                result["signature"] = signature(self.server, arm, context,
-                                                (folder / "server.log").read_text(errors="replace"), expected)
+                text = (folder / "server.log").read_text(errors="replace")
+                if live_check and len(placement.load_modes(text)) != len(expected):
+                    raise placement.Ambiguous("resolved load mode not evidenced")
+                result["signature"] = signature(self.server, arm, context, text, expected)
                 if table:
                     pins.verify_links(pin_paths)
                     if not table_mapped(process.pid, table, self.health.inputs[table]):
@@ -490,6 +552,8 @@ class Runner:
             except TimeoutError:
                 result["capped_phase"] = "arm work deadline"
             except Exception as error:
+                if live_check:
+                    result["hard_stop"] = str(error)
                 append(self.root / "hard-stops.jsonl", phase=arm.name, ns=time.monotonic_ns(), reason=str(error))
                 raise
             finally:
@@ -497,6 +561,10 @@ class Runner:
                     self.health.sample(force, retiring=process)
 
                 try:
+                    if live_check:
+                        text = (folder / "server.log").read_text(errors="replace")
+                        result["resolved_load_modes"] = placement.load_modes(text)
+                        power.persist(folder / "result.json", result)
                     append(folder / "stops.jsonl", event="measurement-ended", ns=time.monotonic_ns(), result=result)
                 finally:
                     try:
@@ -520,11 +588,28 @@ class Runner:
                  if "/fixtures/" not in path and Path(path).suffix in (".sh", ".py", ".md")]
         self.corpus.write_text("\n".join(path.read_text() for path in files))
 
+    def recover_check(self, deadline, *, first):
+        samples = deque()
+        while time.monotonic() < deadline:
+            self.health.sample(force=True)
+            if first and self.health.headroom >= 22 * 1024**2:
+                return True
+            now = self.health.last_sample_ns
+            samples.append((now, self.health.swap_pages))
+            cutoff = now - RECOVERY_WINDOW * 10**9
+            while len(samples) > 1 and samples[1][0] <= cutoff:
+                samples.popleft()
+            if samples[0][0] <= cutoff and self.health.recovered(*samples[0]):
+                return True
+            self.rest_until(min(deadline, time.monotonic() + 1))
+        return False
+
     def run_check(self):
         setup_budget = rules.CHECK_CEILING - rules.CHECK_PRECHECK - rules.CHECK_CLEANUP
         self.cutoff = min(self.cutoff, time.monotonic() + setup_budget)
         self.prepare_corpus()
-        setups = (*rules.ARMS[:3], replace(rules.ARMS[3], draft="draft-mtp"), rules.ARMS[-1])
+        first, plain, mtp, swift, _, cascade = rules.ARMS
+        setups = (plain, first, mtp, replace(swift, draft="draft-mtp"), cascade)
         self.results = {arm.name: dict(status="not reached", step="start") for arm in setups}
         for index, arm in enumerate(setups):
             end = self.cutoff - rules.CHECK_MINIMUM * (len(setups) - index - 1)
@@ -532,14 +617,9 @@ class Runner:
                 continue
             self.health.arm = f"recovery-before-{arm.name}"
             start_limit = end - rules.REAP - 3
-            while True:
-                self.health.sample(force=True)
-                if self.health.headroom >= 22 * 1024**2:
-                    break
-                if time.monotonic() >= start_limit:
-                    self.results[arm.name]["step"] = "memory recovery"
-                    return
-                self.rest_until(min(start_limit, time.monotonic() + 1))
+            if not self.recover_check(start_limit, first=index == 0):
+                self.results[arm.name]["step"] = "memory recovery"
+                return
             try:
                 reset = self.reset_table(arm, start_limit, live_check=True)
             except TimeoutError:
@@ -651,7 +731,7 @@ def worker(root, state, end, epoch, runtime, *, live_check=False):
     power.persist(state / "worker.pid", os.getpid())
     power.persist(root / "unit-limits.json", check_unit_limits(runtime, state.name + ".service"))
     uptime = boot_uptime()
-    if not live_check and not 0 <= uptime < 1800:
+    if not 0 <= uptime < 1800:
         raise HardStop("unit started outside fresh boot window")
     power.persist(root / "unit-uptime.json", {"seconds": uptime})
     with idle_hold.hold() as idle:
