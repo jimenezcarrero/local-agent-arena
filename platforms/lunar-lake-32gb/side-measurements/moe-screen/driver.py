@@ -1,7 +1,7 @@
 """Supervised, single-start arm runner. The public entry point is launch.py."""
 from dataclasses import replace
 from collections import deque
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -242,7 +242,7 @@ def read_if_present(path):
         return ""
 
 
-def server_command(manifest, arm, context, port, *, live_check=False):
+def server_command(manifest, arm, context, port):
     paths = manifest["paths"]
     sampling = client.SAMPLERS[arm.model]
     command = [manifest["binary"], "-m", paths[arm.model], "--offline", "--host", "127.0.0.1",
@@ -256,8 +256,6 @@ def server_command(manifest, arm, context, port, *, live_check=False):
                 ("--" + ("temp" if key == "temperature" else key.replace("_", "-")), str(value))]
     if arm.model in ("qwen", "swift"):
         command += ["--lazy-mode", "on"]
-        if not live_check:
-            command += ["--load-mode", "mmap"]
     if arm.draft != "none":
         command += ["--spec-draft-n-max", "2", "--spec-draft-ngl", "all", "-ctkd", "f16", "-ctvd", "f16"]
     if arm.draft == "draft-dflash2":
@@ -475,7 +473,7 @@ class Runner:
             result["step"] = "load"
         if reset is not None:
             result["cache_reset"] = reset
-        args = server_command(self.manifest, arm, context, self.port, live_check=live_check)
+        args = server_command(self.manifest, arm, context, self.port)
         power.persist(folder / "argv.json", args)
         free_ports()
         pin_paths = self.manifest["paths"]
@@ -490,10 +488,8 @@ class Runner:
             self.health.pid = process.pid
             worker = None
             try:
-                monitor = watch_load(folder / "load-memory.jsonl", process) if live_check else nullcontext()
-                with monitor as telemetry:
-                    if live_check:
-                        result["load_telemetry"] = telemetry
+                with watch_load(folder / "load-memory.jsonl", process) as telemetry:
+                    result["load_telemetry"] = telemetry
                     self.health.sample(force=True)
                     self.ready(process, min(start + rules.LOAD, work_end))
                 self.health.sample(force=True)
@@ -503,7 +499,7 @@ class Runner:
                 result["load_io"] = client.io_counters(process.pid)
                 expected = self.manifest["totals"][arm.model][arm.draft]
                 text = (folder / "server.log").read_text(errors="replace")
-                if live_check and len(placement.load_modes(text)) != len(expected):
+                if len(placement.load_modes(text)) != len(expected):
                     raise placement.Ambiguous("resolved load mode not evidenced")
                 result["signature"] = signature(self.server, arm, context, text, expected)
                 if table:
@@ -564,10 +560,9 @@ class Runner:
                     self.health.sample(force, retiring=process)
 
                 try:
-                    if live_check:
-                        text = (folder / "server.log").read_text(errors="replace")
-                        result["resolved_load_modes"] = placement.load_modes(text)
-                        power.persist(folder / "result.json", result)
+                    text = (folder / "server.log").read_text(errors="replace")
+                    result["resolved_load_modes"] = placement.load_modes(text)
+                    power.persist(folder / "result.json", result)
                     append(folder / "stops.jsonl", event="measurement-ended", ns=time.monotonic_ns(), result=result)
                 finally:
                     try:

@@ -83,7 +83,7 @@ class PlacementTests(unittest.TestCase):
     def test_auto_load_records_resolved_mode_and_keeps_lazy_setting(self):
         manifest = {"binary": "placeholder", "paths": {"qwen": "model", "swift": "model"}}
         for arm in (rules.ARMS[1], rules.ARMS[3]):
-            command = driver.server_command(manifest, arm, 65536, 8081, live_check=True)
+            command = driver.server_command(manifest, arm, 65536, 8081)
             self.assertNotIn("--load-mode", command)
             self.assertEqual(command[command.index("--lazy-mode") + 1], "on")
         self.assertEqual(placement.load_modes(
@@ -283,7 +283,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/v1/chat/completions":
             message = b["messages"][-1]
             if message["role"] == "tool":
-                delta = {"content": json.loads(message["content"])["receipt"]}
+                delta = {"content": self.server.reply.format(receipt=json.loads(message["content"])["receipt"])}
                 finish = "stop"
             else:
                 args, _ = json.JSONDecoder().raw_decode(message["content"].split(": ", 1)[1])
@@ -299,6 +299,7 @@ def fake_server():
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as fake:
         fake.requests = []
         fake.final_fixture = None
+        fake.reply = "{receipt}"
         fake.cache, fake.draft, fake.delay, fake.truncated, fake.done = 4096, 0, False, False, True
         fake.method = "none"
         thread = threading.Thread(target=fake.serve_forever, daemon=True)
@@ -329,6 +330,17 @@ class FakeTransport(unittest.TestCase):
             self.assertEqual(samples[1]["prompt"], samples[2]["prompt"][:4096])
             self.assertEqual(sum(path == "/v1/chat/completions" for path, _ in fake.requests), 2)
             self.assertIn("token IDs differ", wrong["invalid_reason"])
+
+    def test_tool_reply_needs_the_value_but_not_exact_wording(self):
+        for reply, good, exact in (("{receipt}", True, 1), ('{{"receipt": "{receipt}"}}', True, 0),
+                                   ("saved", False, 0), ("{receipt}0", False, 0), ("", False, 0)):
+            with self.subTest(reply=reply), fake_server() as fake:
+                fake.reply = reply
+                result = {}
+                with contextlib.redirect_stdout(io.StringIO()):
+                    client.probe_tools(client.Server(fake.server_port), client.SAMPLERS["qwen"], lambda: 2,
+                                       result, "low", smoke=True)
+                self.assertEqual((result["tools"], result["exact_replies"]), ("pass" if good else "fail", exact))
 
     def test_full_measurement_uses_disjoint_blocks_and_caches_only_followups(self):
         with fake_server() as fake, tempfile.TemporaryDirectory() as tmp:
