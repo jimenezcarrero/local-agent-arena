@@ -197,8 +197,18 @@ srv init: context checkpoints enabled, max = 4, min spacing = 256
         expected = [dict(architecture="nemotron_h_moe", layers=1, lazy=0,
                          cpu=8 * placement.MIB, vulkan=64 * placement.MIB)]
         signature = driver.signature(Fake(), arm, 65536, log, expected)
-        self.assertEqual(signature["reasoning"], "high")
+        self.assertEqual(signature["reasoning"], "low")
         self.assertTrue(signature["placement"]["flash_attention"])
+        for levels, rejected, expected_mode in (
+            ([], [], "thinking-on"),
+            (["high"], [], "unavailable"),
+            (["low", "high"], ["low"], "unavailable"),
+        ):
+            props["chat_template_caps"] = dict(reasoning_effort_levels=levels,
+                                               reasoning_effort_rejected=rejected)
+            self.assertEqual(driver.signature(Fake(), arm, 65536, log, expected)["reasoning"], expected_mode)
+        props["chat_template_caps"] = {}
+        self.assertEqual(driver.signature(Fake(), arm, 65536, log, expected)["reasoning"], "unavailable")
         with self.assertRaises(placement.Ambiguous):
             driver.signature(Fake(), arm, 65536, log.replace("n_ubatch = 1024", "n_ubatch = 512"), expected)
         props["build_info"] = "b1-abcdef0"
@@ -282,7 +292,7 @@ class FakeTransport(unittest.TestCase):
             corpus = Path(tmp) / "corpus"
             corpus.write_text("synthetic corpus")
             config = dict(model="swift", draft="none", tools=True, port=fake.server_port, corpus=str(corpus),
-                          request_cap=2,deadline=time.monotonic()+15,reasoning="high")
+                          request_cap=2,deadline=time.monotonic()+15,reasoning="low")
             with contextlib.redirect_stdout(io.StringIO()):
                 result = client.measure(config)
             self.assertTrue(result["speed_valid"])
@@ -297,10 +307,38 @@ class FakeTransport(unittest.TestCase):
                 used |= block
             for i in (1, 3, 5):
                 self.assertEqual(b[i]["prompt"], b[i+1]["prompt"][:4096])
-            self.assertTrue(all(b["reasoning_effort"] == "high" for p,b in fake.requests if p == "/v1/chat/completions"))
+            tool_bodies = [body for path, body in fake.requests if path == "/v1/chat/completions"]
+            self.assertEqual(len(tool_bodies), 16)
+            self.assertTrue(all(body["reasoning_effort"] == "low"
+                                and body["chat_template_kwargs"] == {"enable_thinking": True}
+                                for body in tool_bodies))
             with contextlib.redirect_stdout(io.StringIO()):
                 wrong = client.measure(dict(config, reference_ids="not the observed hash"))
             self.assertIn("token IDs differ", wrong["invalid_reason"])
+
+    def test_no_levels_uses_thinking_and_missing_low_preserves_speed(self):
+        with fake_server() as fake, tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "corpus"
+            corpus.write_text("synthetic corpus")
+            config = dict(model="cascade", draft="none", tools=True, port=fake.server_port, corpus=str(corpus),
+                          request_cap=2, deadline=time.monotonic() + 15)
+            with contextlib.redirect_stdout(io.StringIO()):
+                thinking = client.measure(dict(config, reasoning="thinking-on"))
+            self.assertEqual(thinking["tools"], "pass")
+            tool_bodies = [body for path, body in fake.requests if path == "/v1/chat/completions"]
+            self.assertEqual(len(tool_bodies), 16)
+            self.assertTrue(all("reasoning_effort" not in body
+                                and body["chat_template_kwargs"] == {"enable_thinking": True}
+                                for body in tool_bodies))
+
+            fake.requests.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                unavailable = client.measure(dict(config, reasoning="unavailable"))
+            self.assertTrue(unavailable["speed_valid"])
+            self.assertEqual(unavailable["tools"], "inconclusive")
+            self.assertEqual(rules.verdict(dict(unavailable, setup="confirmed"), (50, 100),
+                                           provisional=True), "inconclusive")
+            self.assertFalse(any(path == "/v1/chat/completions" for path, _ in fake.requests))
 
     def test_bad_cache_truncation_or_draft_are_rejected(self):
         with fake_server() as fake:

@@ -249,10 +249,18 @@ def signature(server, arm, context, log, expected):
                     r"K \(f16\)", r"V \(f16\)"):
         if not re.search(pattern, log):
             raise placement.Ambiguous("missing effective context or thread settings")
+    caps = props.get("chat_template_caps") or {}
+    levels = caps.get("reasoning_effort_levels")
+    rejected = caps.get("reasoning_effort_rejected", [])
+    reasoning = "unavailable"
+    if levels == []:
+        reasoning = "thinking-on"
+    elif isinstance(levels, list) and "low" in levels and "low" not in rejected:
+        reasoning = "low"
     return {"context": context, "draft": arm.draft, "sampler": client.SAMPLERS[arm.model],
             "build": props["build_info"], "placement": actual,
             "template_sha256": client.identity(props.get("chat_template_tool_use") or props["chat_template"]),
-            "reasoning": "high" if props["chat_template_caps"]["reasoning_effort_levels"] else None}
+            "reasoning": reasoning}
 
 
 def stop_owned(process, record, limit, *, grace=3, sample=None):

@@ -167,9 +167,10 @@ def completion(server, tokens, seed, sampler, timeout, *, follow=False, draft="n
 
 def tool_reply(server, messages, sampler, timeout, reasoning=None):
     body = dict(messages=messages, tools=[EDIT], seed=101, max_tokens=4096, stream=True,
-                stream_options={"include_usage": True}, **sampler)
-    if reasoning is not None:
-        body["reasoning_effort"] = reasoning
+                stream_options={"include_usage": True}, chat_template_kwargs={"enable_thinking": True},
+                **sampler)
+    if reasoning == "low":
+        body["reasoning_effort"] = "low"
     content, reasoning, calls, finish = [], [], {}, None
     with cap(timeout):
         for event in server.events("/v1/chat/completions", body, timeout, require_done=True):
@@ -297,10 +298,14 @@ def measure(config):
             raise Invalid("no draft proposals in measured requests")
         result["speed_valid"] = True
         if config["tools"]:
-            try:
-                probe_tools(server, sampler, timeout, result, config.get("reasoning"))
-            except Invalid as error:
-                result.update(tools="fail", invalid_reason=str(error))
+            reasoning = config.get("reasoning")
+            if reasoning not in ("low", "thinking-on"):
+                result.update(tools="inconclusive", tool_reason="template does not confirm low effort or no levels")
+            else:
+                try:
+                    probe_tools(server, sampler, timeout, result, reasoning)
+                except Invalid as error:
+                    result.update(tools="fail", invalid_reason=str(error))
     except TimeoutError:
         result["capped_phase"] = pending or ("tools" if result["speed_valid"] else "setup or warm-up")
         if pending:
