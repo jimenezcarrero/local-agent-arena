@@ -67,7 +67,7 @@ The result is exactly one of:
 
 - **complete:** HTTP 200, a finish reason followed by `[DONE]` were seen, and all downstream writes succeeded. This establishes relay-side completion; reconcile with Pi's exit and session to assess what Pi used.
 - **client closed:** Pi closed the connection first
-- **rejected:** the request failed the relay's checks and was not forwarded
+- **rejected:** not forwarded, with the reason: the request failed the relay's checks, or admission was closed
 - **server error:** an HTTP error or an error event inside the stream
 - **cut off:** the server closed the stream without a finish reason and `[DONE]`
 - **timeout** or **relay error:** anything else
@@ -83,7 +83,7 @@ The relay cannot decide this alone. Before it writes anything, a killed client a
 3. With admission closed, the relay closes the server connection of any open request and records it as **client closed**. A request that was still waiting is recorded as **rejected** and never forwarded.
 4. The driver reopens admission only after the drain check passes and just before the next Pi call.
 
-The relay logs each admission change with its time. The first observed failure is the earlier of the end of input and a failed write. If neither was seen before admission closed, or the server stays busy, the evidence is incomplete and the run stops.
+The relay logs each admission change with its time. The first observed failure is the earlier of the end of input and a failed write. If neither can be shown for an open request, or the server stays busy, the evidence is incomplete and the run stops.
 
 The driver matches start and end rows by number. A missing, repeated or damaged row, a restarted relay or a failed log write leaves the evidence incomplete and stops the run. A turn that ends normally needs its last request to be **complete**.
 
