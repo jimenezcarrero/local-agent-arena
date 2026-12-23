@@ -301,6 +301,10 @@ class Handler(BaseHTTPRequestHandler):
                                      predicted_ms=1000,draft_n=self.server.draft,draft_n_accepted=0)))
         elif self.path == "/v1/chat/completions":
             message = b["messages"][-1]
+            if any("reasoning_content" in m and m["reasoning_content"] is None for m in b["messages"]):
+                # The pinned server fails on this; seen in the third full run.
+                self.send_error(500)
+                return
             if message["role"] == "tool":
                 delta = {"content": self.server.reply.format(receipt=json.loads(message["content"])["receipt"])}
                 finish = "stop"

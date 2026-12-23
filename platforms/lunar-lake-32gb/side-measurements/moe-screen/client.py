@@ -206,8 +206,11 @@ def tool_reply(server, messages, sampler, timeout, reasoning=None):
                 finish = choice.get("finish_reason")
     if finish is None:
         raise Invalid("tool stream missing finish")
-    return finish, dict(role="assistant", content="".join(content) or None,
-                        reasoning_content="".join(reasoning) or None, tool_calls=list(calls.values()))
+    reply = dict(role="assistant", content="".join(content) or None, tool_calls=list(calls.values()))
+    if reasoning:
+        # The server rejects a null here, so a reply without thinking omits the key.
+        reply["reasoning_content"] = "".join(reasoning)
+    return finish, reply
 
 
 def names_receipt(reply, receipt):
