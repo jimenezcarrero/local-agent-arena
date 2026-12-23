@@ -102,21 +102,21 @@ def strict_observations(work, baseline):
 
 
 def match_slots(events, turn, slots):
-    """Use observed request intervals, not a global/latest output cap."""
+    """Match a new slot to the latest request forwarded when the poll returned."""
     forwards={r["number"]:r for r in events if r["event"]=="forwarded" and r["turn"]==turn}
     ends={r["number"]:r for r in events if r["event"]=="request_end" and r["turn"]==turn}
     seen=set()
-    previous=0
     for slot in slots:
-        candidates=[n for n, start in forwards.items() if n in ends
-                    and start["ns"]<=slot["observed_ns"]
-                    and ends[n]["ns"]>=slot["poll_ns"]]
-        require(len(candidates)==1, "slot/request association unclear")
-        number,=candidates
-        require(number>previous and number not in seen, "slot/request order mismatch")
-        require(forwards[number]["limit"]==ends[number]["limit"]==slot["params"]["n_predict"],
+        number = next((n for n in reversed(forwards) if forwards[n]["ns"] <= slot["observed_ns"]), None)
+        require(number in ends, "slot/request association unclear")
+        require(not seen or number > max(seen), "slot/request order mismatch")
+        end = ends[number]
+        # A cancelled request can still be active on the server after relay teardown.
+        require(end["ns"] >= slot["poll_ns"]
+                or slot.get("draining") and end["result"] != "complete",
+                "slot/request association unclear")
+        require(forwards[number]["limit"]==end["limit"]==slot["params"]["n_predict"],
                 "active slot cap differs from its request")
-        previous=number
         seen.add(number)
     require(all(n in seen for n,e in ends.items() if e["result"]=="complete"),
             "completed request has no active slot evidence")
