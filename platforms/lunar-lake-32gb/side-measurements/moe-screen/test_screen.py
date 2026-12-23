@@ -238,6 +238,9 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
         elif self.path == "/completion":
+            if self.server.final_fixture is not None:
+                self.stream({"tokens": [1]}, self.server.final_fixture)
+                return
             if self.server.delay:
                 try:
                     self.send_response(200)
@@ -275,6 +278,7 @@ class Handler(BaseHTTPRequestHandler):
 def fake_server():
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as fake:
         fake.requests = []
+        fake.final_fixture = None
         fake.cache, fake.draft, fake.delay, fake.truncated, fake.done = 4096, 0, False, False, True
         fake.method = "none"
         thread = threading.Thread(target=fake.serve_forever, daemon=True)
@@ -353,6 +357,28 @@ class FakeTransport(unittest.TestCase):
             fake.truncated, fake.draft = False, 4
             with self.assertRaisesRegex(client.Invalid,"unexpected speculative"):
                 client.completion(server,[1]*4096,101,sample,2)
+
+    def test_completion_replays_sanitized_inkling_warmup(self):
+        fixture = json.loads(Path(__file__).with_name("inkling-warmup-final.json").read_text())
+        with fake_server() as fake:
+            fake.final_fixture = fixture
+            server = client.Server(fake.server_port)
+            sample = client.SAMPLERS["inkling"]
+            result = client.completion(server, [1] * 512, 100, sample, 2, draft="draft-dflash2")
+            self.assertEqual((result["prompt"], result["cached"], result["output"]), (512, 0, 128))
+            self.assertEqual((result["proposed"], result["accepted"]), (190, 31))
+            methods = fixture["generation_settings"]
+            for value in ("none,draft-mtp", "none,draft-dflash2,ngram-mod", "none,draft-dflash2,"):
+                methods["speculative.types"] = value
+                with self.assertRaisesRegex(client.Invalid, "effective speculative type differs"):
+                    client.completion(server, [1] * 512, 100, sample, 2, draft="draft-dflash2")
+
+    def test_plain_completion_accepts_both_none_entries(self):
+        with fake_server() as fake:
+            fake.method = "none,none"
+            server = client.Server(fake.server_port)
+            result = client.completion(server, [1] * 512, 100, client.SAMPLERS["qwen"], 2)
+            self.assertEqual(result["proposed"], 0)
 
     def test_keepalives_do_not_extend_request_and_missing_done_fails(self):
         with fake_server() as fake:

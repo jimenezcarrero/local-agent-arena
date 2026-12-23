@@ -49,6 +49,11 @@ and rejected the response. The pinned source initializes the list with
 the list as comma-separated names. `none` creates no implementation. The
 startup log, cap and warm-up draft counts show that DFlash2 was active.
 
+The same source implies that the no-draft command (`--spec-type none`)
+would report `none,none`. The original client rejected that spelling too,
+so Qwen4 plain and Cascade would also have failed this check if reached.
+This is a source-based diagnosis, not an observed candidate result.
+
 The error was in the client's validation, so the warm-up is evidence of
 loading and active draft proposals only. The driver stopped before the timed
 requests or tool probes. Arms 2–6 and the optional 131K check were not

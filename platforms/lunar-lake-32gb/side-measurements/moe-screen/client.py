@@ -143,7 +143,10 @@ def completion(server, tokens, seed, sampler, timeout, *, follow=False, draft="n
     if settings.get("ignore_eos") is not True:
         raise Invalid("EOT was not ignored")
     methods = settings.get("speculative.types")
-    if methods not in (("", "none") if draft == "none" else (draft,)):
+    expected = [] if draft == "none" else [draft]
+    if not isinstance(methods, str) or [
+        method for method in (methods.split(",") if methods else []) if method != "none"
+    ] != expected:
         raise Invalid("effective speculative type differs")
     timings = final["timings"]
     cached, prompt, output = (timings[k] for k in ("cache_n", "prompt_n", "predicted_n"))
