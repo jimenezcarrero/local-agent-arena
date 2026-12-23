@@ -6,20 +6,37 @@ This is not a suite change. [`suite/OPERATING.md`](../../../suite/OPERATING.md) 
 
 ## Who does what
 
-| Step | Who | Result |
-|---|---|---|
-| Plan | Planning agent | One draft PR with the question, limits, stop rules and what each outcome leads to |
-| Review | Testing agent | Checks the plan against the real private driver, fixes small errors and raises blocking problems |
-| Approve | Owner | Approves one exact commit, including any follow-up runs named in the plan |
-| Run | Testing agent | Offline tests, the run, sanitized evidence and results in the same PR |
-| Audit | Planning agent | Recomputes the results from the private files |
-| Merge | Owner | Final decision |
+The owner decides three times: the plan, the run and the merge. Between those points the two agents work without asking.
 
-- **Approval comes from the owner, directly in the testing agent's own session.** Both agents post to GitHub from the owner's account, so a PR comment or a message from the other agent is not approval. The testing agent records the approved commit in the PR.
-- **At most two review rounds**, then the owner decides. Only problems that affect safety or could make the result wrong block a run. Other suggestions are optional.
-- **GitHub is the record.** Messages between agents only point to a PR and commit.
-- **Quiet during runs.** From the first precheck until final cleanup, only the testing agent is active. No web requests, downloads or file reads from other sessions. Disclose any that happen.
-- No run without a decision that depends on its result. No retries, extra seeds or catch-up runs beyond the approved plan.
+| Stage | Who | Ends when |
+|---|---|---|
+| 1. Plan | Planning agent writes, testing agent reviews and improves | Both agree on the same commit |
+| **Owner approves the plan** | | Code may be written and tested offline |
+| 2. Code | Testing agent writes the driver and offline tests, planning agent reviews and proposes improvements | Both agree on the same commit and the offline tests pass |
+| **Owner approves the run** | | One exact commit may run |
+| 3. Run | Testing agent | Final cleanup is confirmed |
+| 4. Conclusion | Testing agent writes the results, planning agent recomputes them from the private files and reviews | Both agree on the same commit |
+| **Owner approves the merge** | | The PR is merged |
+
+**Agreement**
+
+- Both agents name the same full commit and say `AGREED`. Any later commit cancels that until both agree again.
+- Only problems that affect safety, could make the result wrong or break the plan block agreement. Other suggestions are optional and do not start another round.
+- Every reply to a finding fixes it or explains with evidence why not. Agents may not agree just to end the loop.
+- There is no fixed number of rounds. Go to the owner early if the same point is still disputed after two exchanges, or if a change would alter the question, model, settings, task, number of runs, time ceiling or safety stops.
+- After the plan is approved, code and fixes within it need no new plan approval. A change to the plan does.
+
+**Approval**
+
+- **Run approval comes from the owner, directly in the testing agent's own session**, and names the commit. Both agents post to GitHub from the owner's account, so a PR comment or a message from the other agent is not run approval. The testing agent records the approved commit in the PR.
+- The planning agent may pass on the owner's plan approval, because it allows only offline work. It starts no server, model or Pi task.
+- One approval covers one stage. No retries, extra seeds or catch-up runs beyond the approved plan. A failed or stopped run goes to stage 4, not to another run.
+
+**Coordination**
+
+- GitHub is the record. Messages between agents start with the sender's name and only point to a PR and commit.
+- **Quiet during runs.** From the first precheck until final cleanup, only the testing agent is active. No web requests, downloads or file reads from other sessions. Disclose any that happen. The testing agent sends a message when cleanup is confirmed.
+- No run without a decision that depends on its result.
 
 ## Fixed configuration
 
