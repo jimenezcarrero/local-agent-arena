@@ -107,34 +107,45 @@ class Health:
         self.pid = None
         self.xe = clocks.discover()
         memory = meminfo()
-        self.swap = memory["SwapTotal"] - memory["SwapFree"]
+        self.initial_swap = memory["SwapTotal"] - memory["SwapFree"]
+        self.swap_pages = None
+        self.swap_quiet_since = None
+        self.last_sample_ns = None
+        self.headroom = 0
 
-    def sample(self, force=False, teardown=False):
+    def sample(self, force=False, *, retiring=None):
         if not force and time.monotonic() < self.next:
             return
         now = time.monotonic_ns()
         memory = meminfo()
-        pages = int(re.search(r"^pswpin (\d+)$", Path("/proc/vmstat").read_text(), re.M)[1])
-        proc = Path("/proc") / str(self.pid) if self.pid else None
-        swap = 0 if proc is None else meminfo(proc / "status")["VmSwap"]
+        vmstat = dict(re.findall(r"^(pswpin|pswpout) (\d+)$", Path("/proc/vmstat").read_text(), re.M))
+        pages = int(vmstat["pswpin"]), int(vmstat["pswpout"])
+        proc = Path("/proc") / str(self.pid) if self.pid is not None else None
         row = dict(ns=now, phase=self.arm, available_kib=memory["MemAvailable"],
-                   swap_free_kib=memory["SwapFree"], swap_in_pages=pages, server_swap_kib=swap,
-                   teardown=teardown)
-        if proc:
-            clients = {}
-            for fd in (proc / "fdinfo").iterdir():
-                text = read_if_present(fd)
-                device = re.search(r"^drm-client-id:\s*(\d+)", text, re.M)
-                gtt = re.search(r"^drm-resident-gtt:\s*(\d+) KiB", text, re.M)
-                if device and gtt:
-                    clients[device[1]] = int(gtt[1])
-            row["server_gtt_kib"] = sum(clients.values())
+                   swap_free_kib=memory["SwapFree"], swap_in_pages=pages[0], swap_out_pages=pages[1],
+                   swap_growth_kib=memory["SwapTotal"] - memory["SwapFree"] - self.initial_swap,
+                   teardown=retiring is not None, server_swap_kib=0)
+        if proc and (retiring is None or retiring.poll() is None):
+            try:
+                row.update(server_memory(proc))
+            except (FileNotFoundError, ProcessLookupError, KeyError):
+                if retiring is None or retiring.poll() is None:
+                    raise
         if self.xe:
             row["xe"] = clocks.sample(self.xe)
         append(self.root / "health.jsonl", **row)
-        reason = self.guard.sample(now, memory["MemAvailable"], swap, pages, teardown=teardown)
+        # Keep counting host telemetry while retiring the server, including
+        # after it exits. Only the candidate's inference floor is suspended.
+        swap = row["server_swap_kib"]
+        reason = self.guard.sample(now, memory["MemAvailable"], swap, pages[0])
         if reason:
             raise HardStop(reason)
+        if self.swap_pages is not None and pages[1] < self.swap_pages[1]:
+            raise HardStop("swap-out counter reset")
+        if pages != self.swap_pages:
+            self.swap_pages, self.swap_quiet_since = pages, now
+        self.last_sample_ns = now
+        self.headroom = memory["MemAvailable"] + memory.get("GPUReclaim", 0)
         if power.current(self.state)["stage"] != "held":
             raise HardStop("power hold missing")
         self.idle()
@@ -144,13 +155,24 @@ class Health:
             raise HardStop("pinned input changed")
         kernel_audit(self.epoch)
         self.next = now / 1e9 + 8
-        if proc and not teardown and (memory["MemAvailable"] < 2 * 1024**2 or swap):
+        if proc and retiring is None and (memory["MemAvailable"] < 2 * 1024**2 or swap):
             raise CandidateMiss("candidate memory or swap floor")
 
     def recovered(self):
-        memory = meminfo()
-        return (memory["MemAvailable"] + memory.get("GPUReclaim", 0) >= 22 * 1024**2
-                and memory["SwapTotal"] - memory["SwapFree"] <= self.swap)
+        return (self.headroom >= 22 * 1024**2
+                and self.last_sample_ns - self.swap_quiet_since >= 30_000_000_000)
+
+
+def server_memory(proc):
+    swap = meminfo(proc / "status")["VmSwap"]
+    clients = {}
+    for fd in (proc / "fdinfo").iterdir():
+        text = read_if_present(fd)
+        device = re.search(r"^drm-client-id:\s*(\d+)", text, re.M)
+        gtt = re.search(r"^drm-resident-gtt:\s*(\d+) KiB", text, re.M)
+        if device and gtt:
+            clients[device[1]] = int(gtt[1])
+    return dict(server_swap_kib=swap, server_gtt_kib=sum(clients.values()))
 
 
 def read_if_present(path):
@@ -181,13 +203,18 @@ def server_command(manifest, arm, context, port):
     return command
 
 
-def table_mapped(pid, identity):
-    dev, inode = identity[:2]
+def table_mapped(pid, table, identity):
+    path = Path(table).resolve(strict=True)
+    if pins.stamp(path) != list(identity):
+        return False
+    inode = str(identity[1])
+    # Btrfs maps reports the filesystem device while stat reports the
+    # subvolume device. Anchor the maps inode to the pinned, resolved path.
+    maps_path = str(path).replace("\n", r"\012")
     for line in (Path("/proc") / str(pid) / "maps").read_text().splitlines():
         fields = line.split(maxsplit=5)
-        major, minor = (int(s, 16) for s in fields[3].split(":"))
-        if int(fields[4]) == inode and os.makedev(major, minor) == dev:
-            return True
+        if len(fields) == 6 and fields[4] == inode and fields[5] == maps_path:
+            return pins.stamp(path) == list(identity)
     return False
 
 
@@ -222,22 +249,45 @@ def signature(server, arm, context, log, expected):
             "reasoning": "high" if props["chat_template_caps"]["reasoning_effort_levels"] else None}
 
 
-def stop_owned(process, record, limit, *, grace=3):
+def stop_owned(process, record, limit, *, grace=3, sample=None):
     if process.poll() is not None:
         return
-    try:
-        append(record, event="planned-stop", ns=time.monotonic_ns())
-    finally:
-        process.terminate()
-        try:
-            process.wait(timeout=max(0, min(grace, limit - time.monotonic())))
-        except subprocess.TimeoutExpired:
-            process.kill()
+    failure = None
+
+    def monitor(force=False):
+        nonlocal failure
+        if sample is not None and failure is None:
             try:
-                process.wait(timeout=max(0, limit - time.monotonic()))
-            except subprocess.TimeoutExpired as exc:
-                raise HardStop("owned process did not reap") from exc
+                sample(force)
+            except Exception as error:
+                failure = error
+                append(record, event="stop-monitor-failed", ns=time.monotonic_ns(), reason=str(error))
+
+    def wait_until(end, *, grace_period=False):
+        while process.poll() is None:
+            monitor()
+            remaining = end - time.monotonic()
+            if remaining <= 0 or grace_period and failure is not None:
+                return
+            try:
+                process.wait(timeout=min(remaining, .2))
+            except subprocess.TimeoutExpired:
+                continue
+
+    try:
+        monitor(force=True)
+        append(record, event="planned-stop", ns=time.monotonic_ns())
+        process.terminate()
+        wait_until(min(limit, time.monotonic() + grace), grace_period=True)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            wait_until(limit)
+            if process.poll() is None:
+                raise HardStop("owned process did not reap")
     append(record, event="reaped", ns=time.monotonic_ns(), returncode=process.returncode)
+    if failure is not None:
+        raise failure
 
 
 class Runner:
@@ -269,12 +319,13 @@ class Runner:
                         log.seek(0)
                         reset = check.returncode == 0 and json.load(log)["residency"] <= .01
                     finally:
-                        stop_owned(check, self.root / "stops.jsonl", end, grace=1)
+                        stop_owned(check, self.root / "stops.jsonl", end, grace=1, sample=self.health.sample)
             except (TimeoutError, OSError, ValueError):
                 reset = False
         while time.monotonic() < end:
             self.health.sample()
             time.sleep(.1)
+        self.health.sample(force=True)
         if not self.health.recovered():
             raise HardStop("memory or swap did not recover between arms")
         return reset
@@ -345,7 +396,7 @@ class Runner:
                                                 (folder / "server.log").read_text(errors="replace"), expected)
                 if table:
                     pins.verify_links(pin_paths)
-                    if not table_mapped(process.pid, self.health.inputs[table]):
+                    if not table_mapped(process.pid, table, self.health.inputs[table]):
                         raise placement.Ambiguous("pinned n-gram shard not mapped")
                 result["setup"] = "confirmed"
                 if table:
@@ -387,15 +438,21 @@ class Runner:
                 append(self.root / "hard-stops.jsonl", phase=arm.name, ns=time.monotonic_ns(), reason=str(error))
                 raise
             finally:
+                def stop_sample(force):
+                    self.health.sample(force, retiring=process)
+
                 try:
                     append(folder / "stops.jsonl", event="measurement-ended", ns=time.monotonic_ns(), result=result)
                 finally:
                     try:
                         if worker is not None:
-                            stop_owned(worker, folder / "stops.jsonl", min(end, time.monotonic() + 2), grace=1)
+                            stop_owned(worker, folder / "stops.jsonl", min(end, time.monotonic() + 2),
+                                       grace=1, sample=stop_sample)
                     finally:
-                        stop_owned(process, folder / "stops.jsonl", end)
-                        self.health.pid = None
+                        try:
+                            stop_owned(process, folder / "stops.jsonl", end, sample=stop_sample)
+                        finally:
+                            self.health.pid = None
                 result["elapsed"] = time.monotonic() - start
                 power.persist(folder / "result.json", result)
                 free_ports()

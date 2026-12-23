@@ -2,10 +2,12 @@ import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import mmap
 import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -78,6 +80,24 @@ class Decisions(unittest.TestCase):
 
 
 class PlacementTests(unittest.TestCase):
+    def test_table_mapping_checks_live_inode_path_and_pinned_stamp(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "table shard"
+            path.write_bytes(bytes(mmap.PAGESIZE))
+            alias = path.with_name("second shard")
+            alias.symlink_to(path)
+            identity = pins.stamp(path)
+            self.assertFalse(driver.table_mapped(os.getpid(), path, identity))
+            with path.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ):
+                self.assertTrue(driver.table_mapped(os.getpid(), alias, identity))
+                other = path.with_name("another inode")
+                other.write_bytes(bytes(mmap.PAGESIZE))
+                self.assertFalse(driver.table_mapped(os.getpid(), other, pins.stamp(other)))
+                path.unlink()
+                other.rename(path)
+                self.assertFalse(driver.table_mapped(os.getpid(), path, identity))
+                self.assertFalse(driver.table_mapped(os.getpid(), path, pins.stamp(path)))
+
     def test_qwen_lazy_bytes_in_cpu_buffer(self):
         model = dict(vulkan=64 * placement.MIB, cpu=8 * placement.MIB, lazy=128 * placement.MIB, layers=1)
         log = """load_tensors: loading model tensors, this can take a while... (load_mode = mmap)
@@ -357,6 +377,36 @@ class Rehearsal(unittest.TestCase):
             self.assertIsNotNone(proc.returncode)
             self.assertIn('"event": "reaped"',(path/"stops").read_text())
 
+    def test_sigterm_resistant_child_is_monitored_and_reaped(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stop_log = Path(folder) / "stops"
+            command = [sys.executable, "-c", "import signal, time; "
+                       "signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"]
+            guard = driver.Guard()
+            self.assertIsNone(guard.sample(1, 3 * 1024**2, 0, 0))
+            samples = []
+
+            def sample(force):
+                # Exercise the real 10 s guard without waiting through an
+                # entire hardware sampling interval in this offline test.
+                ns = (8 + 4 * len(samples)) * 10**9
+                samples.append(force)
+                if reason := guard.sample(ns, 3 * 1024**2, 0, 0):
+                    raise driver.HardStop(reason)
+
+            with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proc:
+                try:
+                    self.assertEqual(proc.stdout.readline().strip(), "ready")
+                    driver.stop_owned(proc, stop_log, time.monotonic() + 2, grace=.45, sample=sample)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+            self.assertEqual(proc.returncode, -9)
+            self.assertTrue(samples[0])
+            self.assertGreaterEqual(guard.last_ns, 16 * 10**9)
+            self.assertIsNone(guard.reason)
+            self.assertIn('"event": "reaped"', stop_log.read_text())
+
     def test_hard_stop_prevents_later_arms_and_keeps_completed_control(self):
         with tempfile.TemporaryDirectory() as root:
             run = driver.Runner(Path(root), {}, None, time.monotonic() + rules.CEILING)
@@ -400,6 +450,54 @@ class Rehearsal(unittest.TestCase):
                 with self.assertRaisesRegex(TimeoutError, "outer MoE screen ceiling"):
                     launch.run(root, revision)
             self.assertFalse((root / "started").exists())
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_swap_growth_is_recorded_but_recovery_requires_quiet_counters_and_headroom(self):
+        memory = dict(MemAvailable=22 * 1024**2, SwapTotal=1024, SwapFree=1024)
+        counters = [100, 200]
+        with (
+            tempfile.TemporaryDirectory() as work,
+            patch.object(driver, "meminfo", return_value=memory),
+            patch.object(Path, "read_text", autospec=True,
+                         side_effect=lambda _: f"pswpin {counters[0]}\npswpout {counters[1]}\n"),
+            patch.object(driver.clocks, "discover", return_value=[]),
+            patch.object(power, "current", return_value={"stage": "held"}),
+            patch.object(driver, "desktop"),
+            patch.object(driver, "check_disk"),
+            patch.object(driver, "kernel_audit"),
+        ):
+            path = Path(work)
+            health = driver.Health(path, path, {}, lambda: None, 0)
+
+            def sample(at):
+                with patch.object(time, "monotonic_ns", return_value=at * 10**9):
+                    health.sample(force=True)
+
+            sample(1)
+            memory["SwapFree"] -= 4
+            counters[1] += 1
+            for at in (9, 17, 25, 33, 38):
+                sample(at)
+            self.assertFalse(health.recovered())
+            sample(39)
+            self.assertTrue(health.recovered())
+            counters[0] += 1
+            sample(40)
+            self.assertFalse(health.recovered())
+            for at in (48, 56, 64):
+                sample(at)
+            memory["MemAvailable"] -= 1
+            sample(70)
+            self.assertFalse(health.recovered())
+            memory["GPUReclaim"] = 1
+            sample(71)
+            self.assertTrue(health.recovered())
+            with (path / "health.jsonl").open() as evidence:
+                # The read_text mock only supplies synthetic /proc/vmstat.
+                last = json.loads(list(evidence)[-1])
+            self.assertEqual(last["swap_growth_kib"], 4)
+            self.assertEqual((last["swap_in_pages"], last["swap_out_pages"]), (101, 201))
 
 
 class PowerTests(unittest.TestCase):
