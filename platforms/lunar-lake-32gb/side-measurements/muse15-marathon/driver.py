@@ -8,6 +8,7 @@ import signal
 import socket
 import stat
 import subprocess
+import sys
 import time
 
 
@@ -46,7 +47,7 @@ def rows(path, *, final=False):
     return [json.loads(line) for line in data.splitlines(keepends=True) if line.endswith(b"\n")]
 
 
-def session(directory, prompts, previous=None):
+def session(directory, prompts, previous=None, *, timed_out=False):
     """Verify the single linear session and its exact append boundary."""
     files = list(directory.iterdir())
     require(len(files) == 1 and files[0].suffix == ".jsonl" and not files[0].is_symlink(),
@@ -68,7 +69,9 @@ def session(directory, prompts, previous=None):
     seen = set()
     parent = None
     user = []
-    pending = set()
+    allowed = set(previous["allowed_missing"]) if previous else set()
+    pending = {}
+    last_assistant = None
     for entry in entries[1:]:
         ident = entry.get("id")
         require(isinstance(ident, str) and ident not in seen and entry.get("parentId") == parent,
@@ -78,20 +81,26 @@ def session(directory, prompts, previous=None):
         message = entry.get("message", {})
         role = message.get("role")
         if role == "user":
-            require(not pending, "unresolved tool calls before prompt")
+            require(set(pending) <= allowed, "unresolved tool calls before prompt")
             content = message["content"]
             user.append(content if isinstance(content, str) else
                         "".join(block["text"] for block in content if block["type"] == "text"))
         elif role == "assistant":
-            pending.update(block["id"] for block in message.get("content", [])
-                           if block["type"] == "toolCall")
+            last_assistant = ident
+            for block in message.get("content", []):
+                if block["type"] == "toolCall":
+                    require(block["id"] not in pending, "duplicate tool identifier")
+                    pending[block["id"]] = ident
         elif role == "toolResult":
             require(message["toolCallId"] in pending, "orphan tool result")
-            pending.remove(message["toolCallId"])
+            del pending[message["toolCallId"]]
         if entry["type"] == "compaction":
-            require(entry.get("firstKeptEntryId") in seen and not pending, "unusable compaction")
-    require(user == list(prompts) and not pending, "unusable continuation")
-    return dict(name=file.name, id=header["id"], raw=raw, count=len(entries), new=entries[first:])
+            require(entry.get("firstKeptEntryId") in seen and set(pending) <= allowed, "unusable compaction")
+    if timed_out and last_assistant is not None and any(e.get("id") == last_assistant for e in entries[first:]):
+        allowed.update(call for call, owner in pending.items() if owner == last_assistant)
+    require(user == list(prompts) and set(pending) <= allowed, "unusable continuation")
+    return dict(name=file.name, id=header["id"], raw=raw, count=len(entries), new=entries[first:],
+                allowed_missing=sorted(allowed))
 
 
 def tree(work):
@@ -116,13 +125,28 @@ def tree(work):
 
 def integrity(work, expected):
     actual = tree(work)
+    extras = []
+    invalid = []
+    reserved_imports = sys.stdlib_module_names | {"orders", "pytest", "_pytest", "pluggy",
+                                                "packaging", "iniconfig", "py", "tests",
+                                                "sitecustomize", "usercustomize"}
     for name in set(actual) | set(expected):
         if re.fullmatch(r"orders/(?!conftest\.py$)[A-Za-z_][A-Za-z0-9_]*\.py|CHANGELOG\.md", name):
             require(name not in actual or actual[name] is not None, "invalid source path")
+        elif name in expected:
+            require(name in actual and actual[name] == expected[name], "protected fixture changed")
         else:
-            require(name in expected and name in actual and actual[name] == expected[name],
-                    "unexpected workspace change")
-    return actual
+            path = Path(name)
+            parts = path.parts
+            extras.append(name)
+            require(not any(part in (".pi", "AGENTS.md", "CLAUDE.md", "AGENTS.MD", "CLAUDE.MD")
+                            for part in parts), "agent configuration changed")
+            if (parts[0] == "tests" or path.name in ("conftest.py", "pytest.ini", ".pytest.ini",
+                    "pytest.toml", ".pytest.toml", "pyproject.toml", "tox.ini", "setup.cfg")
+                    or len(parts) == 1 and path.name != "orders"
+                    and path.name.split(".", 1)[0] in reserved_imports):
+                invalid.append(name)
+    return actual, sorted(extras), sorted(invalid)
 
 
 def request_evidence(events, turn, announced, timeout_ns):
@@ -158,6 +182,9 @@ def request_evidence(events, turn, announced, timeout_ns):
         last = e
         if e.get("rejection") == "settings":
             raise RuntimeError("unsupported request settings")
+        if (e.get("rejection") == "admission" and "forwarded" not in q
+                and timeout_ns is not None and e["ns"] >= timeout_ns):
+            continue
         if e["result"] == "complete":
             require("forwarded" in q and e["done"] and e["status"] == 200, "invalid completion")
             completed.append(e)
@@ -172,6 +199,8 @@ def request_evidence(events, turn, announced, timeout_ns):
         else:
             raise RuntimeError("unexpected relay failure")
     if timeout_ns is None:
+        if last is not None and last.get("context_overflow"):
+            raise RuntimeError("context limit: unrecovered provider rejection")
         require(last is not None and last["result"] == "complete", "incomplete turn response")
     else:
         require(sum(e.get("failure_ns", -1) >= timeout_ns and e["result"] == "client closed"

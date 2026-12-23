@@ -11,6 +11,11 @@ import threading
 import time
 
 
+def context_overflow(error):
+    return isinstance(error, dict) and (error.get("type") == "exceed_context_size_error"
+                                        or error.get("code") == "context_length_exceeded")
+
+
 class EventStream:
     """Observe SSE framing without changing or logging the response body."""
 
@@ -63,9 +68,7 @@ class EventStream:
             return
         value = json.loads(payload)
         self.error |= "error" in value or value.get("type") == "error"
-        error = value.get("error")
-        if isinstance(error, dict):
-            self.overflow |= error.get("code") == "context_length_exceeded"
+        self.overflow |= context_overflow(value.get("error"))
         for choice in value.get("choices", []):
             reason = choice.get("finish_reason")
             if reason:
@@ -172,13 +175,15 @@ class Handler(BaseHTTPRequestHandler):
         result = "relay error"
         side = "downstream"
         started = False
+        error_body = bytearray()
         upstream = http.client.HTTPConnection("127.0.0.1", self.server.upstream_port,
                                               timeout=self.server.upstream_timeout)
         try:
             if tx.turn is None:
                 result = "rejected"
                 row["rejection"] = "admission"
-                self.send_error(503)
+                with contextlib.suppress(OSError):
+                    self.send_error(503)
                 return
             try:
                 size = int(self.headers["Content-Length"])
@@ -235,6 +240,11 @@ class Handler(BaseHTTPRequestHandler):
                         stream.feed(chunk)
                         if stream.error:
                             tx.fail("stream_error", "upstream")
+                    elif response.status == 400 and len(error_body) <= 64 * 1024:
+                        error_body.extend(chunk)
+                if 0 < len(error_body) <= 64 * 1024:
+                    with contextlib.suppress(ValueError, AttributeError):
+                        stream.overflow = context_overflow(json.loads(error_body).get("error"))
                 if response.status != 200 or stream.error:
                     result = "server error"
                 elif stream.done and not stream.line and not stream.data:
@@ -243,11 +253,13 @@ class Handler(BaseHTTPRequestHandler):
                     result = "cut off"
         except TimeoutError:
             tx.fail("timeout", side)
-            result = "timeout"
+            if result != "rejected":
+                result = "timeout"
         except OSError as exc:
             lost = side == "downstream" and isinstance(exc, (BrokenPipeError, ConnectionResetError))
             tx.fail("write_failure" if lost else "io", side)
-            result = "client closed" if lost else "relay error"
+            if result != "rejected":
+                result = "client closed" if lost else "relay error"
         except (ValueError, http.client.HTTPException):
             tx.fail("protocol", side)
         finally:
@@ -258,8 +270,10 @@ class Handler(BaseHTTPRequestHandler):
             tx.ended.set()
             eof.join()
             with state.lock:
-                if tx.failure and tx.failure["cause"] == "driver_cancel" and result != "rejected":
+                if tx.failure and tx.failure["cause"] == "driver_cancel" and result not in ("rejected", "complete"):
                     result = "client closed"
+                if tx.failure and tx.failure["cause"] == "driver_cancel" and result == "complete":
+                    tx.failure = None
                 if result not in ("complete", "rejected", "client closed", "timeout"):
                     tx.fail(result, side)
                 state.active = None
