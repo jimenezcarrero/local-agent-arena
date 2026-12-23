@@ -1,6 +1,6 @@
 # Muse: one supervised Arena 4 run at 65K
 
-**Plan for review. Nothing has run and no run is approved.**
+**Plan and offline implementation. No benchmark has run and no run is approved.**
 
 ## Question
 
@@ -130,6 +130,30 @@ Rerun the #128 tests that still apply, and add these. Use fake processes and a f
 - **Full rehearsal:** all 8 turns with a fake Pi and server, plus an early stop.
 
 Time limits may be shortened in tests, except the 330 s one, which has to pass Pi's real 300 s limit.
+
+## Implementation and evidence
+
+- The Arena 4 relay retains the Arena 3 byte-preserving transport and private
+  admission control. It records the validated cap before writing the request,
+  then measures the wait for response headers and the largest gap between
+  successful body reads, including the first body read. The slot check uses
+  request order and overlapping monotonic observation intervals; it stops if
+  a completed request has no active slot evidence or a slot cannot be matched
+  uniquely. A rejected overflow may have no slot.
+- The private driver reuses Arena 3's cgroup cleanup, session and compaction
+  checks, launch guard, runtime pins and power restoration. A diagnostic
+  grade after each turn and the final suite grade have separate records.
+  The stricter checks report end-of-turn source changes and sandboxed
+  behavior separately.
+- For the conclusion, join the private relay, slot and server timing records
+  by turn and request order. Use session tool calls and their matching results
+  to count the source lines actually returned, accounting for range and
+  truncation; if the coverage is unclear, report it as such. For an anchor,
+  identify the response that produced its final write before running
+  `context_view.py SESSION ASSISTANT_ENTRY_ID`. The command prints private
+  projected text, tool arguments and replayed reasoning. The agents classify
+  that evidence independently; unsupported context or ambiguous write
+  attribution is **unknown**. Publish only the source category and counts.
 
 ## What the result leads to
 
