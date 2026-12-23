@@ -1,5 +1,8 @@
 # Runbook: HP EliteBook 8 G1i — Intel Core Ultra 5 238V, 32GB
 
+**Results so far:** [README.md](README.md). The S0–S4 search below has not been run as
+written; the results come from separate side measurements.
+
 These are instructions for an agent (or a person) continuing the benchmark
 campaign on this laptop. The methodology is the one in [`../../suite/`](../../suite/README.md).
 This file only covers what's specific to this machine and what to test.
