@@ -301,9 +301,14 @@ class Handler(BaseHTTPRequestHandler):
                                      predicted_ms=1000,draft_n=self.server.draft,draft_n_accepted=0)))
         elif self.path == "/v1/chat/completions":
             message = b["messages"][-1]
-            if any("reasoning_content" in m and m["reasoning_content"] is None for m in b["messages"]):
-                # The pinned server fails on this; seen in the third full run.
+            if any(not m.get("reasoning_content", "set") for m in b["messages"]):
+                # The pinned server fails on null; seen in the third full run. Empty means it was not omitted.
                 self.send_error(500)
+                return
+            if self.server.raw:
+                raw = self.server.raw.pop(0)
+                self.stream()
+                self.wfile.write(raw)
                 return
             if message["role"] == "tool":
                 delta = {"content": self.server.reply.format(receipt=json.loads(message["content"])["receipt"])}
@@ -322,6 +327,7 @@ def fake_server():
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as fake:
         fake.requests = []
         fake.final_fixture = None
+        fake.raw = []
         fake.reply = "{receipt}"
         fake.cache, fake.draft, fake.delay, fake.truncated, fake.done = 4096, 0, False, False, True
         fake.method = "none"
@@ -381,6 +387,31 @@ class FakeTransport(unittest.TestCase):
                 self.assertTrue(result["speed_valid"])
                 self.assertEqual(result["probes"], [False] * completed)
                 self.assertEqual(result.get("capped_phase"), capped)
+
+    def test_malformed_reply_is_a_miss_but_server_fault_is_not(self):
+        def sse(value):
+            return b"data: " + json.dumps(value).encode() + b"\n\n"
+
+        def delta(value):
+            return sse({"choices": [{"delta": value}]})
+
+        bad = (b"data: {broken\n\n", b"data: \xff\n\n", sse([]), sse({"choices": {}}), sse({"choices": ["x"]}),
+               delta([]), delta({"content": 1}), delta({"tool_calls": ["x"]}),
+               delta({"tool_calls": [{"index": 0, "function": {"name": "edit", "arguments": {}}}]}))
+        faults = (sse({"error": {"code": 500}}), delta({"content": "cut off"}))
+        with fake_server() as fake, contextlib.redirect_stdout(io.StringIO()):
+            server = client.Server(fake.server_port)
+            for raw in bad:
+                with self.subTest(raw=raw):
+                    fake.raw, result = [raw], {}
+                    client.probe_tools(server, client.SAMPLERS["qwen"], lambda: 2, result, "high")
+                    self.assertEqual(result["probes"], [False] + [True] * 12)
+            for raw in faults:
+                with self.subTest(raw=raw):
+                    fake.raw, result = [raw], {}
+                    with self.assertRaises(client.ServerFault):
+                        client.probe_tools(server, client.SAMPLERS["qwen"], lambda: 2, result, "high")
+                    self.assertEqual(result["probes"], [])
 
     def test_full_measurement_uses_disjoint_blocks_and_caches_only_followups(self):
         with fake_server() as fake, tempfile.TemporaryDirectory() as tmp:
@@ -478,7 +509,7 @@ class FakeTransport(unittest.TestCase):
             with self.assertRaises(client.Capped):
                 client.completion(server,[1]*4096,101,client.SAMPLERS["qwen"],.075)
             fake.done = False
-            with self.assertRaisesRegex(client.Invalid,"truncated SSE"):
+            with self.assertRaisesRegex(client.ServerFault,"truncated SSE"):
                 client.tool_reply(server,[{"role":"user","content":'Call edit: {}'}],client.SAMPLERS["qwen"],2)
 
 
