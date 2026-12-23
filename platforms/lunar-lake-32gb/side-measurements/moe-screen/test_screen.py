@@ -606,11 +606,20 @@ class Rehearsal(unittest.TestCase):
         release = threading.Event()
         with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(["sleep", "60"]) as proc:
             try:
+                path = Path(tmp) / "load-memory.jsonl"
                 with patch.object(driver, "server_memory", side_effect=lambda _: release.wait(5) and {}):
-                    with driver.watch_load(Path(tmp) / "load-memory.jsonl", proc) as report:
+                    with driver.watch_load(path, proc) as report:
                         time.sleep(.1)
+                        reader, = (t for t in threading.enumerate() if t.name == "load-log")
                     self.assertFalse(report["finished"])
                     self.assertGreater(report["max_gap_s"], 1)
+                    closed = dict(report)
+                    release.set()
+                    reader.join(5)
+                    self.assertFalse(reader.is_alive())
+                # A read that returns late publishes nothing.
+                self.assertFalse(path.exists())
+                self.assertEqual(report, closed)
             finally:
                 release.set()
                 proc.kill()

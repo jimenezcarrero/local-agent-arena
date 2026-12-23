@@ -194,7 +194,7 @@ def memory_components(memory):
 @contextmanager
 def watch_load(path, process):
     """Record load memory as evidence only. Health and its guard own every stop."""
-    stop = threading.Event()
+    stop, publishing, closed = threading.Event(), threading.Lock(), False
     state = dict(samples=0, errors=0, max_gap_s=0.0, finished=False)
     last = time.monotonic_ns()
 
@@ -205,24 +205,30 @@ def watch_load(path, process):
                 # Stamped after the read, so one slow read already shows as a gap.
                 row = dict(**server_memory(Path("/proc") / str(process.pid)),
                            **memory_components(meminfo()), ns=time.monotonic_ns())
-                gap = (row["ns"] - last) / 10**9
-                state["max_gap_s"] = max(state["max_gap_s"], gap)
-                if gap > 1:
-                    append(path, ns=row["ns"], event="gap", seconds=gap)
-                append(path, **row)
-                state["samples"] += 1
-                last = row["ns"]
+                with publishing:
+                    if closed:
+                        return
+                    gap = (row["ns"] - last) / 10**9
+                    state["max_gap_s"] = max(state["max_gap_s"], gap)
+                    if gap > 1:
+                        append(path, ns=row["ns"], event="gap", seconds=gap)
+                    append(path, **row)
+                    state["samples"] += 1
+                    last = row["ns"]
             except Exception as error:
                 # An exiting server loses VmSwap before it can be reaped.
-                state["errors"] += 1
-                try:
-                    append(path, ns=time.monotonic_ns(), event="error", reason=repr(error))
-                except OSError:
-                    pass
+                with publishing:
+                    if closed:
+                        return
+                    state["errors"] += 1
+                    try:
+                        append(path, ns=time.monotonic_ns(), event="error", reason=repr(error))
+                    except OSError:
+                        pass
             stop.wait(.5)
         state["finished"] = True
 
-    thread = threading.Thread(target=collect, daemon=True)
+    thread = threading.Thread(target=collect, name="load-log", daemon=True)
     report = {}
     thread.start()
     try:
@@ -230,9 +236,12 @@ def watch_load(path, process):
     finally:
         stop.set()
         thread.join(timeout=1)
-        report.update(state)
-        # A stretch without samples at the end, or a stuck read, is a gap too.
-        report["max_gap_s"] = max(report["max_gap_s"], (time.monotonic_ns() - last) / 10**9)
+        with publishing:
+            # A read that returns after this must not change the log or the report.
+            closed = True
+            report.update(state)
+            # A stretch without samples at the end, or a stuck read, is a gap too.
+            report["max_gap_s"] = max(report["max_gap_s"], (time.monotonic_ns() - last) / 10**9)
 
 
 def read_if_present(path):
