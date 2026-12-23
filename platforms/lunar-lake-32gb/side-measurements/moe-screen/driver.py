@@ -1,0 +1,519 @@
+"""Supervised, single-start arm runner. The public entry point is launch.py."""
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+
+import client
+import pins
+import placement
+import power
+import rules
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "muse15-memory"))
+sys.path.insert(0, str(HERE.parent / "muse15-launches"))
+from guard import Guard
+import idle_hold
+import clocks
+
+PORT = 8081
+PORTS = "sport = :8080 or sport = :8081 or sport = :11435"
+
+
+class HardStop(RuntimeError):
+    pass
+
+
+class CandidateMiss(RuntimeError):
+    pass
+
+
+def output(*argv, timeout=2):
+    return subprocess.check_output(argv, timeout=timeout, text=True).strip()
+
+
+def append(path, **row):
+    with path.open("a") as out:
+        print(json.dumps(row), file=out)
+
+
+def free_ports():
+    if output("ss", "-Hltn", PORTS):
+        raise HardStop("reserved ports are not free")
+
+
+def meminfo(path=Path("/proc/meminfo")):
+    return {k: int(v) for k, v in re.findall(r"^(\w+):\s+(\d+) kB$", path.read_text(), re.M)}
+
+
+def kernel_audit(epoch):
+    text = output("journalctl", "--system", "-k", "--since", f"@{int(epoch)}",
+                  "-q", "--no-pager", "-o", "cat", timeout=3)
+    if re.search(r"Killed process \d+|oom-kill:|Out of memory:|Memory cgroup out of memory", text, re.I):
+        raise HardStop("kernel OOM")
+
+
+def desktop():
+    if output("omarchy-shell", "lock", "isLocked") != "false":
+        raise HardStop("desktop locked")
+    current = idle_hold.status()
+    if current["screensaverStarted"] or current["processes"]["screensaver"] or current["processes"]["lock"]:
+        raise HardStop("screensaver or lock")
+    return current
+
+
+def boot_uptime():
+    return float(Path("/proc/uptime").read_text().split()[0])
+
+
+def precheck(root, epoch):
+    uptime = boot_uptime()
+    memory = meminfo()
+    if not 0 <= uptime < 1800 or os.sysconf("SC_PAGE_SIZE") != 4096:
+        raise HardStop("fresh boot and expected page size required")
+    if memory["SwapTotal"] - memory["SwapFree"] > 256 * 1024:
+        raise HardStop("initial swap exceeds limit")
+    headroom = memory["MemAvailable"] + memory.get("GPUReclaim", 0)
+    if headroom < 22 * 1024**2:
+        raise HardStop("initial memory headroom too low")
+    check_disk(root)
+    free_ports()
+    if not Path("/var/log/journal").is_dir() or not output("journalctl", "--system", "-k", "-n", "1",
+                                                            "-q", "--no-pager", "-o", "cat"):
+        raise HardStop("kernel journal unavailable")
+    kernel_audit(epoch)
+    return uptime, desktop()["stayAwake"]
+
+
+def check_disk(root):
+    disk = os.statvfs(root)
+    if disk.f_bavail * disk.f_frsize < 10 * 1024**3:
+        raise HardStop("disk reserve")
+
+
+class Health:
+    def __init__(self, root, state, inputs, idle, epoch):
+        self.root, self.state, self.inputs, self.idle, self.epoch = root, state, inputs, idle, epoch
+        self.guard = Guard()
+        self.next = 0.
+        self.arm = "precheck"
+        self.pid = None
+        self.xe = clocks.discover()
+        memory = meminfo()
+        self.swap = memory["SwapTotal"] - memory["SwapFree"]
+
+    def sample(self, force=False, teardown=False):
+        if not force and time.monotonic() < self.next:
+            return
+        now = time.monotonic_ns()
+        memory = meminfo()
+        pages = int(re.search(r"^pswpin (\d+)$", Path("/proc/vmstat").read_text(), re.M)[1])
+        proc = Path("/proc") / str(self.pid) if self.pid else None
+        swap = 0 if proc is None else meminfo(proc / "status")["VmSwap"]
+        row = dict(ns=now, phase=self.arm, available_kib=memory["MemAvailable"],
+                   swap_free_kib=memory["SwapFree"], swap_in_pages=pages, server_swap_kib=swap,
+                   teardown=teardown)
+        if proc:
+            clients = {}
+            for fd in (proc / "fdinfo").iterdir():
+                text = read_if_present(fd)
+                device = re.search(r"^drm-client-id:\s*(\d+)", text, re.M)
+                gtt = re.search(r"^drm-resident-gtt:\s*(\d+) KiB", text, re.M)
+                if device and gtt:
+                    clients[device[1]] = int(gtt[1])
+            row["server_gtt_kib"] = sum(clients.values())
+        if self.xe:
+            row["xe"] = clocks.sample(self.xe)
+        append(self.root / "health.jsonl", **row)
+        reason = self.guard.sample(now, memory["MemAvailable"], swap, pages, teardown=teardown)
+        if reason:
+            raise HardStop(reason)
+        if power.current(self.state)["stage"] != "held":
+            raise HardStop("power hold missing")
+        self.idle()
+        desktop()
+        check_disk(self.root)
+        if any(pins.stamp(Path(path)) != expected for path, expected in self.inputs.items()):
+            raise HardStop("pinned input changed")
+        kernel_audit(self.epoch)
+        self.next = now / 1e9 + 8
+        if proc and not teardown and (memory["MemAvailable"] < 2 * 1024**2 or swap):
+            raise CandidateMiss("candidate memory or swap floor")
+
+    def recovered(self):
+        memory = meminfo()
+        return (memory["MemAvailable"] + memory.get("GPUReclaim", 0) >= 22 * 1024**2
+                and memory["SwapTotal"] - memory["SwapFree"] <= self.swap)
+
+
+def read_if_present(path):
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        return ""
+
+
+def server_command(manifest, arm, context, port):
+    paths = manifest["paths"]
+    sampling = client.SAMPLERS[arm.model]
+    command = [manifest["binary"], "-m", paths[arm.model], "--offline", "--host", "127.0.0.1",
+               "--port", str(port), "--alias", arm.model, "--no-webui", "--no-mmproj", "--no-warmup",
+               "--slots", "--fit", "off", "-ngl", "all", "-np", "1", "-c", str(context),
+               "-fa", "on", "-ctk", "f16", "-ctv", "f16", "-t", "2", "-tb", "2",
+               "-b", "2048", "-ub", "1024", "--cache-ram", "0", "--ctx-checkpoints", "4", "--jinja",
+               "--chat-template-kwargs", '{"enable_thinking":true}', "-lv", "5",
+               "--spec-type", arm.draft]
+    command += [x for key, value in sampling.items() for x in
+                ("--" + ("temp" if key == "temperature" else key.replace("_", "-")), str(value))]
+    if arm.model in ("qwen", "swift"):
+        command += ["--load-mode", "mmap", "--lazy-mode", "on"]
+    if arm.draft != "none":
+        command += ["--spec-draft-n-max", "2", "--spec-draft-ngl", "all", "-ctkd", "f16", "-ctvd", "f16"]
+    if arm.draft == "draft-dflash2":
+        command += ["-md", paths["inkling-draft"], "--spec-draft-p-min", "0", "--spec-draft-sampling", "greedy"]
+    return command
+
+
+def table_mapped(pid, identity):
+    dev, inode = identity[:2]
+    for line in (Path("/proc") / str(pid) / "maps").read_text().splitlines():
+        fields = line.split(maxsplit=5)
+        major, minor = (int(s, 16) for s in fields[3].split(":"))
+        if int(fields[4]) == inode and os.makedev(major, minor) == dev:
+            return True
+    return False
+
+
+def signature(server, arm, context, log, expected):
+    with client.cap(3):
+        props, slots = server.json("/props"), server.json("/slots")
+    build = re.fullmatch(r"b\d+-([0-9a-f]{7,40})", props.get("build_info", ""))
+    if not build or not pins.LLAMA_REVISION.startswith(build[1]):
+        raise placement.Contradiction("server build differs from the pinned revision")
+    if len(slots) != 1:
+        raise placement.Contradiction("wrong slot count")
+    slot, = slots
+    if slot.get("n_ctx") != context or slot.get("speculative") is not (arm.draft != "none"):
+        raise placement.Contradiction("effective slot context or speculation differs")
+    params = props["default_generation_settings"]["params"]
+    client.verify_sampling(params, client.SAMPLERS[arm.model])
+    method = re.findall(r"adding speculative implementation '([^']+)'", log)
+    if list(dict.fromkeys(method)) != ([] if arm.draft == "none" else [arm.draft]):
+        raise placement.Contradiction("llama.cpp initialized another speculation method")
+    if arm.draft != "none" and not re.search(r"- n_max=2,", log):
+        raise placement.Ambiguous("draft cap not evidenced")
+    actual = placement.check_log(log, expected)
+    for pattern in (r"\bn_batch\s*=\s*2048\b", r"\bn_ubatch\s*=\s*1024\b",
+                    r"\bn_threads = 2(?:, | \()n_threads_batch = 2\b", r"context checkpoints enabled, max = 4",
+                    r"prompt cache is disabled - use",
+                    r"K \(f16\)", r"V \(f16\)"):
+        if not re.search(pattern, log):
+            raise placement.Ambiguous("missing effective context or thread settings")
+    return {"context": context, "draft": arm.draft, "sampler": client.SAMPLERS[arm.model],
+            "build": props["build_info"], "placement": actual,
+            "template_sha256": client.identity(props.get("chat_template_tool_use") or props["chat_template"]),
+            "reasoning": "high" if props["chat_template_caps"]["reasoning_effort_levels"] else None}
+
+
+def stop_owned(process, record, limit, *, grace=3):
+    if process.poll() is not None:
+        return
+    try:
+        append(record, event="planned-stop", ns=time.monotonic_ns())
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=max(0, min(grace, limit - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                process.wait(timeout=max(0, limit - time.monotonic()))
+            except subprocess.TimeoutExpired as exc:
+                raise HardStop("owned process did not reap") from exc
+    append(record, event="reaped", ns=time.monotonic_ns(), returncode=process.returncode)
+
+
+class Runner:
+    def __init__(self, root, manifest, health, cutoff, *, port=PORT):
+        self.root, self.manifest, self.health, self.cutoff, self.port = root, manifest, health, cutoff, port
+        self.corpus = root / "corpus.txt"
+        self.server = client.Server(port)
+        self.results = {}
+        self.reference_ids = None
+
+    def rest(self, arm=None):
+        end = time.monotonic() + rules.REST
+        self.health.arm = f"rest-before-{arm.name}" if arm else "rest"
+        self.health.sample(force=True)
+        free_ports()
+        reset = None
+        if arm and arm.model in ("qwen", "swift"):
+            paths = self.manifest["paths"]
+            pins.verify_links(paths)
+            table = paths["table"]
+            try:
+                # Bound mmap/mincore in a child so the hard guard can keep sampling.
+                command = [sys.executable, "-B", str(HERE / "driver.py"), "residency",
+                           table, json.dumps(self.health.inputs[table])]
+                with (self.root / f"{arm.name}-reset.json").open("x+") as log:
+                    check = subprocess.Popen(command, stdout=log, stderr=subprocess.DEVNULL)
+                    try:
+                        self.wait(check, end - 3)
+                        log.seek(0)
+                        reset = check.returncode == 0 and json.load(log)["residency"] <= .01
+                    finally:
+                        stop_owned(check, self.root / "stops.jsonl", end, grace=1)
+            except (TimeoutError, OSError, ValueError):
+                reset = False
+        while time.monotonic() < end:
+            self.health.sample()
+            time.sleep(.1)
+        if not self.health.recovered():
+            raise HardStop("memory or swap did not recover between arms")
+        return reset
+
+    def wait(self, process, deadline, server=None):
+        while True:
+            if server is not None and server.poll() is not None:
+                self.health.pid = None
+                self.health.sample(force=True)
+                raise HardStop("server exited during measurement")
+            if process.poll() is not None:
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError("phase deadline")
+            self.health.sample()
+            time.sleep(.075)
+
+    def ready(self, process, deadline):
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                self.health.pid = None
+                self.health.sample(force=True)
+                raise CandidateMiss("server did not load")
+            self.health.sample()
+            try:
+                if self.server.json("/health", timeout=.8).get("status") == "ok":
+                    listen = output("ss", "-Hltnp", PORTS)
+                    if len(listen.splitlines()) != 1 or f"127.0.0.1:{self.port}" not in listen or f"pid={process.pid}," not in listen:
+                        raise HardStop("listener is not the owned loopback server")
+                    if time.monotonic() >= deadline:
+                        raise CandidateMiss("load deadline")
+                    return
+            except (OSError, ValueError):
+                pass
+            time.sleep(.1)
+        raise CandidateMiss("load deadline")
+
+    def arm(self, arm, reset=None, *, fit=False):
+        folder = self.root / arm.name
+        folder.mkdir()
+        self.health.arm = arm.name
+        start = time.monotonic()
+        end = min(start + arm.seconds, self.cutoff)
+        work_end = end - rules.REAP - 3
+        context = 131072 if fit else 65536
+        result = dict(status="attempted", setup="unknown")
+        if reset is not None:
+            result["cache_reset"] = reset
+        args = server_command(self.manifest, arm, context, self.port)
+        power.persist(folder / "argv.json", args)
+        free_ports()
+        pin_paths = self.manifest["paths"]
+        table = pin_paths["table"] if arm.model in ("qwen", "swift") else None
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("LLAMA_ARG_", "GGML_", "HF_", "LD_", "VK_"))}
+        with (folder / "server.log").open("xb") as log:
+            process = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=env)
+            self.health.pid = process.pid
+            worker = None
+            try:
+                self.health.sample(force=True)
+                self.ready(process, min(start + rules.LOAD, work_end))
+                self.health.sample(force=True)
+                result["load_s"] = time.monotonic() - start
+                result["load_io"] = client.io_counters(process.pid)
+                expected = self.manifest["totals"][arm.model][arm.draft]
+                result["signature"] = signature(self.server, arm, context,
+                                                (folder / "server.log").read_text(errors="replace"), expected)
+                if table:
+                    pins.verify_links(pin_paths)
+                    if not table_mapped(process.pid, self.health.inputs[table]):
+                        raise placement.Ambiguous("pinned n-gram shard not mapped")
+                result["setup"] = "confirmed"
+                if table:
+                    result["table_mapped"] = True
+                request_cap = (240 if arm == rules.ARMS[0] else
+                               max(150, 1.5 * self.results["inkling-first"]["long"]))
+                config = dict(model=arm.model, draft=arm.draft, tools=arm.tools, fit=fit, pid=process.pid,
+                              port=self.port, deadline=work_end - 2, request_cap=request_cap,
+                              corpus=str(self.corpus), table=table, table_identity=self.health.inputs.get(table),
+                              reasoning=result["signature"]["reasoning"],
+                              reference_ids=self.reference_ids if table and not fit else None)
+                power.persist(folder / "client.json", config)
+                event_path = folder / "client.jsonl"
+                with event_path.open("xb") as out, (folder / "client.err").open("xb") as err:
+                    worker = subprocess.Popen([sys.executable, "-B", str(HERE / "client.py"),
+                                               str(folder / "client.json")], stdout=out, stderr=err)
+                    self.wait(worker, work_end, process)
+                    if worker.returncode != 0:
+                        raise placement.Ambiguous("client process did not produce evidence")
+                records = [json.loads(line) for line in event_path.read_text().splitlines()]
+                terminal, = [r for r in records if r.pop("phase", None) == "result"]
+                result.update(terminal)
+                if table and not fit and self.reference_ids is None:
+                    self.reference_ids = result.get("prompt_ids_sha256")
+                self.health.sample(force=True)
+            except CandidateMiss as error:
+                result.update(reason=str(error), memory_miss="memory" in str(error))
+                if result["setup"] != "confirmed":
+                    result["setup"] = "failed"
+                if "load_s" not in result:
+                    result["load_failed"] = True
+            except placement.Contradiction as error:
+                result.update(setup="failed", reason=str(error))
+            except (placement.Ambiguous, client.Invalid, KeyError) as error:
+                result.update(setup="unknown", reason=str(error))
+            except TimeoutError:
+                result["capped_phase"] = "arm work deadline"
+            except Exception as error:
+                append(self.root / "hard-stops.jsonl", phase=arm.name, ns=time.monotonic_ns(), reason=str(error))
+                raise
+            finally:
+                try:
+                    append(folder / "stops.jsonl", event="measurement-ended", ns=time.monotonic_ns(), result=result)
+                finally:
+                    try:
+                        if worker is not None:
+                            stop_owned(worker, folder / "stops.jsonl", min(end, time.monotonic() + 2), grace=1)
+                    finally:
+                        stop_owned(process, folder / "stops.jsonl", end)
+                        self.health.pid = None
+                result["elapsed"] = time.monotonic() - start
+                power.persist(folder / "result.json", result)
+                free_ports()
+                self.health.sample(force=True)
+        return result
+
+    def run(self):
+        source_paths = pins.git(pins.REPO, "ls-files", "suite").splitlines()
+        files = [pins.REPO / path for path in source_paths
+                 if "/fixtures/" not in path and Path(path).suffix in (".sh", ".py", ".md")]
+        self.corpus.write_text("\n".join(path.read_text() for path in files))
+        chosen = None
+        for i, original in enumerate(rules.ARMS):
+            arm = original
+            prior = self.results
+            if arm.name in ("qwen-mtp", "swift") and prior["qwen-plain"].get("load_failed"):
+                prior[arm.name] = {"status": "not measured", "reason": "plain Qwen failed to load"}
+                continue
+            if arm.name == "swift":
+                chosen = rules.draft_choice(prior["qwen-plain"], prior.get("qwen-mtp", {}))
+                arm = replace(arm, draft=chosen)
+            rest = rules.REST if i else 0
+            if time.monotonic() + rest + rules.remaining_schedule(rules.ARMS[i:]) > self.cutoff + rules.CLEANUP:
+                prior[arm.name] = {"status": "not measured", "reason": "schedule reserve"}
+                if i == 0:
+                    return
+                continue
+            reset = self.rest(arm) if i else None
+            if time.monotonic() + rules.remaining_schedule(rules.ARMS[i:]) > self.cutoff + rules.CLEANUP:
+                prior[arm.name] = {"status": "not measured", "reason": "reserve elapsed before launch"}
+                if i == 0:
+                    return
+                continue
+            prior[arm.name] = self.arm(arm, reset)
+            if arm == rules.ARMS[0] and not (rules.eligible(prior[arm.name]) and prior[arm.name].get("tools") == "pass"):
+                return
+        baseline, verdicts = self.summary()
+        if baseline:
+            selected = []
+            for name, result in verdicts.items():
+                if result in ("pass", "provisional pass"):
+                    key = f"qwen-{'mtp' if chosen == 'draft-mtp' else 'plain'}" if name == "qwen" else name
+                    arm = next(a for a in rules.ARMS if a.name == key)
+                    selected.append((rules.speed(self.results[key])[0], arm))
+            if selected and time.monotonic() + rules.REST + rules.FIT <= self.cutoff:
+                _, arm = min(selected, key=lambda x: x[0])
+                if arm.name == "swift":
+                    arm = replace(arm, draft=chosen)
+                fit = replace(arm, name="fit-131k", seconds=rules.FIT, tools=False)
+                reset = self.rest(fit)
+                if time.monotonic() + rules.FIT <= self.cutoff:
+                    self.results[fit.name] = self.arm(fit, reset, fit=True)
+                else:
+                    self.results[fit.name] = {"status": "not measured", "reason": "fit reserve elapsed"}
+
+    def summary(self):
+        results = self.results
+        control = rules.reference(results.get("inkling-first", {}), results.get("inkling-last", {}))
+        plain, mtp = results.get("qwen-plain", {}), results.get("qwen-mtp", {})
+        selected = rules.draft_choice(plain, mtp)
+        groups = dict(qwen=mtp if selected == "draft-mtp" else plain,
+                      swift=results.get("swift", {}), cascade=results.get("cascade", {}))
+        return control, {name: rules.verdict(arm or {"status": "not measured"}, control,
+                                            provisional=name == "cascade") for name, arm in groups.items()}
+
+
+def check_unit_limits(runtime, unit_name):
+    import dbus
+
+    service = "org.freedesktop.systemd1"
+    bus = dbus.SessionBus(private=True)
+    try:
+        unit = bus.call_blocking(service, "/org/freedesktop/systemd1", service + ".Manager",
+                                 "GetUnit", "s", (unit_name,), timeout=1)
+        values = bus.call_blocking(service, unit, power.PROPERTIES, "GetAll", "s",
+                                   (service + ".Service",), timeout=1)
+        limits = {key: int(values[key]) for key in ("RuntimeMaxUSec", "TimeoutStopUSec")}
+    finally:
+        bus.close()
+    if limits != dict(RuntimeMaxUSec=runtime * 1_000_000, TimeoutStopUSec=45_000_000):
+        raise HardStop("unit deadlines differ")
+    return limits
+
+
+def worker(root, state, end, epoch, runtime):
+    # An expiring unit only stops the current arm and begins cleanup.
+    def terminate(*_):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise HardStop("unit termination")
+
+    signal.signal(signal.SIGTERM, terminate)
+    manifest = power.load(root / "manifest.json")
+    inputs = power.load(state / "inputs.json")
+    power.persist(state / "worker.pid", os.getpid())
+    power.persist(root / "unit-limits.json", check_unit_limits(runtime, state.name + ".service"))
+    uptime = boot_uptime()
+    if not 0 <= uptime < 1800:
+        raise HardStop("unit started outside fresh boot window")
+    power.persist(root / "unit-uptime.json", {"seconds": uptime})
+    with idle_hold.hold() as idle:
+        health = Health(root, state, inputs, idle, epoch)
+        run = Runner(root, manifest, health, end - rules.CLEANUP)
+        failure = None
+        try:
+            health.sample(force=True)
+            run.run()
+        except Exception as error:
+            failure = error
+            append(root / "hard-stops.jsonl", event="worker-stop", ns=time.monotonic_ns(), reason=str(error))
+            raise
+        finally:
+            baseline, verdicts = run.summary()
+            power.persist(root / "summary.json", dict(arms=run.results, inkling_reference=baseline,
+                                                      verdicts=verdicts, stopped=failure is not None))
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "worker":
+        worker(Path(sys.argv[2]), Path(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5]), int(sys.argv[6]))
+    elif sys.argv[1] == "residency":
+        print(json.dumps({"residency": placement.table_residency(sys.argv[2], json.loads(sys.argv[3]), evict=True)}))

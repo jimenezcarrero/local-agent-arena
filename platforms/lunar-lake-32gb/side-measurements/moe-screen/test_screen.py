@@ -1,0 +1,434 @@
+import contextlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+import client
+import driver
+import launch
+import pins
+import placement
+import power
+import rules
+
+
+def valid(**changes):
+    row = dict(status="attempted", setup="confirmed", speed_valid=True, pairs=[40, 50, 60],
+               long=100, tools="pass", signature={"draft": "draft-dflash2"})
+    row.update(changes)
+    return row
+
+
+class Decisions(unittest.TestCase):
+    def test_schedule_reserves_all_rests_and_cleanup(self):
+        self.assertEqual(rules.remaining_schedule(rules.ARMS), 85 * 60)
+        self.assertEqual(rules.CEILING - rules.PRECHECK - rules.remaining_schedule(rules.ARMS), 5 * 60)
+        self.assertEqual(rules.remaining_schedule(rules.ARMS[-1:]), 19 * 60)
+
+    def test_per_metric_drift_at_and_beyond_boundary(self):
+        self.assertEqual(rules.reference(valid(pairs=[95] * 3, long=95), valid(pairs=[105] * 3, long=105)),
+                         (100, 100))
+        self.assertIsNone(rules.reference(valid(long=95), valid(long=105.01)))
+        self.assertIsNone(rules.reference(valid(), valid(pairs=[57] * 3)))
+        self.assertIsNone(rules.reference(valid(tools="fail"), valid()))
+        self.assertIsNone(rules.reference(valid(), valid(signature={"draft": "none"})))
+
+    def test_qwen_choice_excludes_unusable_measurements(self):
+        self.assertEqual(rules.draft_choice(valid(), valid(pairs=[45] * 3, long=400, tools="fail")), "draft-mtp")
+        for mtp in (valid(pairs=[45.01] * 3), valid(pairs=[35] * 3, memory_miss=True),
+                    valid(pairs=[35] * 3, speed_valid=False), valid(pairs=[35] * 3, setup="unknown")):
+            self.assertEqual(rules.draft_choice(valid(), mtp), "none")
+        self.assertEqual(rules.draft_choice(valid(speed_valid=False), valid(pairs=[30] * 3)), "none")
+        for marker in (dict(cache_reset=False), dict(residency_incomplete=True)):
+            self.assertEqual(rules.draft_choice(valid(**marker), valid(pairs=[30] * 3)), "none")
+
+    def test_verdicts_at_boundary_and_outside_bracket(self):
+        row = valid(pairs=[62.5] * 3, long=125)
+        self.assertEqual(rules.verdict(row, (50, 100)), "pass")
+        self.assertEqual(rules.verdict(row, (50, 100), provisional=True), "provisional pass")
+        self.assertEqual(rules.verdict(dict(row, long=500), (50, 100), provisional=True), "provisional speed miss")
+        self.assertEqual(rules.verdict(dict(row, tools="fail"), (50, 100), provisional=True), "fail")
+        self.assertEqual(rules.verdict(dict(row, cache_reset=False), (50, 100)), "inconclusive")
+        self.assertEqual(rules.verdict(row, None), "inconclusive")
+        self.assertEqual(rules.verdict({"status": "not measured"}, (50, 100)), "not measured")
+
+    def test_censoring_is_not_a_proven_median_miss(self):
+        unknown = valid(speed_valid=False, pairs=[30], censored_pairs=[150], long=None, capped_phase="pair")
+        self.assertEqual(rules.verdict(unknown, (50, 100)), "inconclusive")
+        self.assertEqual(rules.verdict(dict(unknown, pairs=[65]), (50, 100)), "fail")
+        self.assertEqual(rules.verdict(dict(unknown, censored_long=126), (50, 100), provisional=True),
+                         "provisional speed miss")
+
+    def test_unit_leaves_independent_cleanup_time(self):
+        argv = launch.unit_command(Path("/private"), Path("/state"), 5700, 7, 300)
+        self.assertIn("RuntimeMaxSec=5280s", argv)
+        self.assertIn("TimeoutStopSec=45s", argv)
+        self.assertTrue(any("ExecStopPost=" in x for x in argv))
+        with self.assertRaises(RuntimeError):
+            launch.unit_command(Path("/private"), Path("/state"), 95, 7, 0)
+
+
+class PlacementTests(unittest.TestCase):
+    def test_qwen_lazy_bytes_in_cpu_buffer(self):
+        model = dict(vulkan=64 * placement.MIB, cpu=8 * placement.MIB, lazy=128 * placement.MIB, layers=1)
+        log = """load_tensors: loading model tensors, this can take a while... (load_mode = mmap)
+load_tensors: layer   0 assigned to device Vulkan0, is_swa = 0
+load_tensors: layer   1 assigned to device Vulkan0, is_swa = 0
+add: tensor per_layer_token_embd.weight (size = 128 MiB) lazy read enabled
+load_tensors: CPU model buffer size = 8.00 MiB
+load_tensors: CPU model buffer size = 128.00 MiB
+load_tensors: Vulkan0 model buffer size = 64.00 MiB
+llama_context: flash_attn            = enabled
+llama_kv_cache: Vulkan0 KV buffer size = 16.00 MiB
+llama_memory_recurrent: Vulkan0 RS buffer size = 8.00 MiB
+"""
+        placement.check_log(log, [model])
+        for broken in (log.replace("layer   1 assigned to device Vulkan0", "layer   1 assigned to device CPU"),
+                       log.replace("Vulkan0 RS", "CPU RS"),
+                       log.replace("64.00 MiB", "62.00 MiB"),
+                       log + "tensor xyz cannot be used with preferred buffer type Vulkan0"):
+            with self.subTest(broken=broken), self.assertRaises(placement.Contradiction):
+                placement.check_log(broken, [model])
+        for missing in (log.replace("lazy read enabled", "absent"), log.replace("= enabled", "= unknown")):
+            with self.assertRaises(placement.Ambiguous):
+                placement.check_log(missing, [model])
+        with self.assertRaises(placement.Ambiguous):
+            placement.check_log(log, [model, model])
+
+    def test_gguf_header_sizes_and_unused_nextn(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            source = root / "gguf-py/gguf"
+            source.mkdir(parents=True)
+            (source / "constants.py").write_text("GGML_QUANT_SIZES = {0: (1, 4)}\n")
+            model = root / "model.gguf"
+            text = lambda s: struct.pack("<Q", len(s)) + s.encode()
+            header = b"GGUF" + struct.pack("<IQQ", 3, 3, 3)
+            header += text("general.architecture") + struct.pack("<I", 8) + text("qwen4exp")
+            for key, n in (("block_count", 2), ("nextn_predict_layers", 1)):
+                header += text(f"qwen4exp.{key}") + struct.pack("<II", 4, n)
+            for offset, name in enumerate(("token_embd.weight", "output.weight", "blk.1.nextn.eh_proj.weight")):
+                header += text(name) + struct.pack("<IQIQ", 1, 16, 0, offset * 64)
+            model.write_bytes(header + bytes(3 * 64))
+            self.assertEqual(placement.model_totals(root, model)["vulkan"], 64)
+            self.assertEqual(placement.model_totals(root, model, include_mtp=True)["vulkan"], 128)
+
+    def test_file_only_residency_and_identity(self):
+        with tempfile.TemporaryDirectory() as work:
+            table = Path(work) / "table"
+            table.write_bytes(b"x" * (4 * os.sysconf("SC_PAGE_SIZE")))
+            self.assertTrue(0 <= placement.table_residency(table, pins.stamp(table), evict=True) <= 1)
+            with self.assertRaisesRegex(RuntimeError, "identity changed"):
+                placement.table_residency(table, [0, 0, 0, 0])
+            with patch.object(placement.os, "posix_fadvise", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    placement.table_residency(table, pins.stamp(table), evict=True)
+
+    def test_both_shards_point_to_same_inode(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            table = root / "table"
+            table.touch()
+            paths = {"table": str(table)}
+            for key in ("qwen", "swift"):
+                nw = root / f"{key}-00001-of-00002.gguf"
+                nw.touch()
+                pins.shard(nw).symlink_to(table)
+                paths[key] = str(nw)
+            pins.verify_links(paths)
+            paths["table"] = paths["qwen"]
+            with self.assertRaisesRegex(RuntimeError, "shard alias"):
+                pins.verify_links(paths)
+
+    def test_signature_requires_the_running_build_and_effective_settings(self):
+        arm = rules.ARMS[-1]
+        props = {"build_info": "b1-5e6424e", "chat_template": "test",
+                 "chat_template_caps": {"reasoning_effort_levels": ["low", "high"]},
+                 "default_generation_settings": {"params": client.SAMPLERS[arm.model]}}
+
+        class Fake:
+            def json(self, path):
+                return props if path == "/props" else [{"n_ctx": 65536, "speculative": False}]
+
+        log = """load_tensors: loading model tensors, (load_mode = none)
+load_tensors: layer 0 assigned to device Vulkan0, is_swa = 0
+load_tensors: layer 1 assigned to device Vulkan0, is_swa = 0
+load_tensors: CPU model buffer size = 8.00 MiB
+load_tensors: Vulkan0 model buffer size = 64.00 MiB
+llama_context: flash_attn = enabled
+llama_context: n_batch = 2048
+llama_context: n_ubatch = 1024
+llama_context: n_threads = 2, n_threads_batch = 2
+llama_kv_cache: Vulkan0 KV buffer size = 16.00 MiB
+llama_kv_cache: size = 16.00 MiB, K (f16): 8.00 MiB, V (f16): 8.00 MiB
+llama_memory_recurrent: Vulkan0 RS buffer size = 8.00 MiB
+srv init: prompt cache is disabled - use `--cache-ram N` to enable it
+srv init: context checkpoints enabled, max = 4, min spacing = 256
+"""
+        expected = [dict(architecture="nemotron_h_moe", layers=1, lazy=0,
+                         cpu=8 * placement.MIB, vulkan=64 * placement.MIB)]
+        signature = driver.signature(Fake(), arm, 65536, log, expected)
+        self.assertEqual(signature["reasoning"], "high")
+        self.assertTrue(signature["placement"]["flash_attention"])
+        with self.assertRaises(placement.Ambiguous):
+            driver.signature(Fake(), arm, 65536, log.replace("n_ubatch = 1024", "n_ubatch = 512"), expected)
+        props["build_info"] = "b1-abcdef0"
+        with self.assertRaisesRegex(placement.Contradiction, "server build"):
+            driver.signature(Fake(), arm, 65536, log, expected)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def stream(self, *events, done=False):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for event in events:
+            self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
+        if done:
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    def do_POST(self):
+        b = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append((self.path, b))
+        if self.path == "/tokenize":
+            payload = json.dumps({"tokens": list(range(sum(client.SIZES)))}).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(payload)
+        elif self.path == "/completion":
+            if self.server.delay:
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    for _ in range(10):
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                        time.sleep(.025)
+                except BrokenPipeError:
+                    pass
+                return
+            n = len(b["prompt"])
+            cache = self.server.cache if b["cache_prompt"] else 0
+            self.stream({"tokens": [1]}, dict(stop=True, stop_type="limit", truncated=self.server.truncated,
+                        tokens_evaluated=n, tokens_predicted=128,
+                        generation_settings=dict(b, **{"speculative.types": self.server.method}),
+                        timings=dict(cache_n=cache,prompt_n=n-cache,predicted_n=128,prompt_ms=100,
+                                     predicted_ms=1000,draft_n=self.server.draft,draft_n_accepted=0)))
+        elif self.path == "/v1/chat/completions":
+            message = b["messages"][-1]
+            if message["role"] == "tool":
+                delta = {"content": json.loads(message["content"])["receipt"]}
+                finish = "stop"
+            else:
+                args, _ = json.JSONDecoder().raw_decode(message["content"].split(": ", 1)[1])
+                delta = {"tool_calls": [{"index": 0, "id": "test-call",
+                                         "function": {"name": "edit", "arguments": json.dumps(args)}}]}
+                finish = "tool_calls"
+            self.stream({"choices": [{"delta": delta}]}, {"choices": [{"finish_reason": finish}]},
+                        done=self.server.done)
+
+
+@contextlib.contextmanager
+def fake_server():
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as fake:
+        fake.requests = []
+        fake.cache, fake.draft, fake.delay, fake.truncated, fake.done = 4096, 0, False, False, True
+        fake.method = "none"
+        thread = threading.Thread(target=fake.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield fake
+        finally:
+            fake.shutdown()
+            thread.join(2)
+
+
+class FakeTransport(unittest.TestCase):
+    def test_full_measurement_uses_disjoint_blocks_and_caches_only_followups(self):
+        with fake_server() as fake, tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "corpus"
+            corpus.write_text("synthetic corpus")
+            config = dict(model="swift", draft="none", tools=True, port=fake.server_port, corpus=str(corpus),
+                          request_cap=2,deadline=time.monotonic()+15,reasoning="high")
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = client.measure(config)
+            self.assertTrue(result["speed_valid"])
+            self.assertEqual((result["singles"], result["loops"]), (10, 3))
+            b = [body for path, body in fake.requests if path == "/completion"]
+            self.assertEqual([len(x["prompt"]) for x in b], [512,4096,4608,4096,4608,4096,4608,16384])
+            self.assertEqual([x["cache_prompt"] for x in b], [False,False,True,False,True,False,True,False])
+            used = set()
+            for index in (0, 2, 4, 6, 7):
+                block = set(b[index]["prompt"])
+                self.assertFalse(used & block)
+                used |= block
+            for i in (1, 3, 5):
+                self.assertEqual(b[i]["prompt"], b[i+1]["prompt"][:4096])
+            self.assertTrue(all(b["reasoning_effort"] == "high" for p,b in fake.requests if p == "/v1/chat/completions"))
+            with contextlib.redirect_stdout(io.StringIO()):
+                wrong = client.measure(dict(config, reference_ids="not the observed hash"))
+            self.assertIn("token IDs differ", wrong["invalid_reason"])
+
+    def test_bad_cache_truncation_or_draft_are_rejected(self):
+        with fake_server() as fake:
+            server = client.Server(fake.server_port)
+            sample = client.SAMPLERS["qwen"]
+            fake.cache = 3900
+            with self.assertRaisesRegex(client.Invalid,"prefix reuse"):
+                client.completion(server,[1]*4608,101,sample,2,follow=True)
+            fake.truncated = True
+            with self.assertRaisesRegex(client.Invalid,"terminal completion"):
+                client.completion(server,[1]*4096,101,sample,2)
+            fake.truncated, fake.draft = False, 4
+            with self.assertRaisesRegex(client.Invalid,"unexpected speculative"):
+                client.completion(server,[1]*4096,101,sample,2)
+
+    def test_keepalives_do_not_extend_request_and_missing_done_fails(self):
+        with fake_server() as fake:
+            server = client.Server(fake.server_port)
+            fake.delay = True
+            with self.assertRaises(client.Capped):
+                client.completion(server,[1]*4096,101,client.SAMPLERS["qwen"],.075)
+            fake.done = False
+            with self.assertRaisesRegex(client.Invalid,"truncated SSE"):
+                client.tool_reply(server,[{"role":"user","content":'Call edit: {}'}],client.SAMPLERS["qwen"],2)
+
+
+class Rehearsal(unittest.TestCase):
+    def test_schedule_runs_both_qwen_arms_and_cascade_after_control(self):
+        with tempfile.TemporaryDirectory() as root:
+            run = driver.Runner(Path(root), {}, None, time.monotonic()+rules.CEILING)
+            seen = []
+
+            def fake_arm(arm, reset, *, fit=False):
+                seen.append((arm.name, arm.draft, fit))
+                if arm.name == "qwen-mtp":
+                    return valid(pairs=[44,45,46])
+                return valid()
+
+            with patch.object(run,"rest",return_value=True), patch.object(run,"arm",side_effect=fake_arm):
+                run.run()
+            self.assertEqual([s[0] for s in seen[:6]], [a.name for a in rules.ARMS])
+            self.assertEqual(seen[3][1], "draft-mtp")
+            self.assertEqual(run.summary()[1], dict(qwen="pass",swift="pass",cascade="provisional pass"))
+            self.assertEqual(len([s for s in seen if s[2]]), 1)
+
+    def test_failed_control_and_failed_load_do_not_start_extra_arms(self):
+        with tempfile.TemporaryDirectory() as root:
+            run = driver.Runner(Path(root), {}, None, time.monotonic()+rules.CEILING)
+            with patch.object(run,"arm",return_value=valid(tools="fail")) as start:
+                run.run()
+            self.assertEqual(start.call_count,1)
+            self.assertEqual(run.summary()[1]["qwen"],"not measured")
+            run.results.clear()
+            with patch.object(run,"rest",return_value=True), patch.object(
+                run,"arm",side_effect=lambda arm,*_,**__: valid(setup="failed",load_failed=True)
+                if arm.name=="qwen-plain" else valid()
+            ) as start:
+                run.run()
+            names = [c.args[0].name for c in start.call_args_list]
+            self.assertNotIn("qwen-mtp",names)
+            self.assertNotIn("swift",names)
+
+    def test_deadline_and_owned_reap(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            h = type("Health", (), {"sample": lambda self: None})()
+            run = driver.Runner(path, {}, h, time.monotonic()+rules.CEILING)
+            with subprocess.Popen(["sleep", "60"]) as proc:
+                try:
+                    with self.assertRaises(TimeoutError):
+                        run.wait(proc,time.monotonic()+.05)
+                finally:
+                    driver.stop_owned(proc,path/"stops",time.monotonic()+2,grace=.2)
+            self.assertIsNotNone(proc.returncode)
+            self.assertIn('"event": "reaped"',(path/"stops").read_text())
+
+    def test_hard_stop_prevents_later_arms_and_keeps_completed_control(self):
+        with tempfile.TemporaryDirectory() as root:
+            run = driver.Runner(Path(root), {}, None, time.monotonic() + rules.CEILING)
+            with patch.object(run, "rest", side_effect=driver.HardStop("AC lost")), patch.object(
+                run, "arm", return_value=valid()
+            ) as start:
+                with self.assertRaisesRegex(driver.HardStop, "AC lost"):
+                    run.run()
+            self.assertEqual(start.call_count, 1)
+            self.assertEqual(run.results["inkling-first"]["tools"], "pass")
+            self.assertIsNone(run.summary()[0])
+
+    def test_outer_alarm_interrupts_blocked_precheck_before_start(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            revision = "a" * 40
+            (root / "approved").write_text(revision)
+            power.persist(root / "manifest.json", {})
+
+            class Observer:
+                def poll(self):
+                    return None
+
+                def wait(self, timeout):
+                    return 0
+
+            def blocked(*_):
+                time.sleep(2)
+                self.fail("outer timer did not interrupt precheck")
+
+            create_temp = tempfile.TemporaryDirectory
+            with (
+                patch.object(pins, "verify_checkout"),
+                patch.object(pins, "verify_manifest", return_value={}),
+                patch.object(tempfile, "TemporaryDirectory", side_effect=lambda **_: create_temp(dir=root)),
+                patch.object(launch.subprocess, "Popen", return_value=Observer()),
+                patch.object(Path, "exists", autospec=True, side_effect=lambda p: p.name == "power.json"),
+                patch.object(driver, "precheck", side_effect=blocked),
+                patch.object(rules, "CEILING", 3.2),
+            ):
+                with self.assertRaisesRegex(TimeoutError, "outer MoE screen ceiling"):
+                    launch.run(root, revision)
+            self.assertFalse((root / "started").exists())
+
+
+class PowerTests(unittest.TestCase):
+    def initial(self):
+        return dict(ac=True, owner="test-owner", profile="performance", holds=[])
+
+    def test_ac_loss_early_release_and_conflicting_hold_latch(self):
+        initial = self.initial()
+        for conflict in (dict(ac=False, holds=[power.TAG]), dict(holds=[]), dict(holds=["foreign"])):
+            state = power.Observation(initial)
+            state.observe(dict(initial, holds=[power.TAG]))
+            state.observe(dict(initial, **conflict))
+            self.assertIsNotNone(state.problem)
+            state.observe(initial, exited=True)
+            self.assertIsNotNone(state.problem)
+
+    def test_restoration_only_writes_a_verified_balanced_mismatch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            baseline = self.initial()
+            power.persist(state/"baseline.json",baseline)
+            row = dict(baseline,stage="released",profile="balanced",problem=None,time=time.monotonic())
+            power.persist(state/"power.json",row)
+            def write(profile):
+                row["profile"] = profile
+                power.persist(state/"power.json",row)
+
+            power.restore(state,state,lambda:row,write,pause=lambda _:None)
+            self.assertEqual(power.load(state/"power-result.json")["result"],"restored")
+            with patch.object(power,"current",return_value=dict(row,stage="released",profile="balanced")):
+                with self.assertRaisesRegex(RuntimeError,"power check"):
+                    power.restore(state,state,lambda:dict(row,ac=False),lambda _:self.fail("wrote"))
