@@ -67,11 +67,22 @@ One server start per arm, two idle minutes between arms.
 | 5 | Inkling, as arm 1 | Speed | 8 min |
 | 6 | Cascade 3, no draft | Speed, tools | 12 min |
 
-Arms total 68 minutes and rests 10. Prechecks get 5 and final cleanup 7. **The session ceiling is 90 minutes**, enforced by an outer timer that does not depend on HTTP timeouts. Loading may take 3 minutes of an arm's limit. An arm starts only if its full limit, the later reserved arms and the cleanup still fit. Work skipped for time is **not measured**, not failed.
+| Item | Time |
+|---|---:|
+| Prechecks | 5 min |
+| Six arms | 68 min |
+| Five rests | 10 min |
+| Final cleanup, protected | 7 min |
+| Slack for boundary checks | 5 min |
+| **Session ceiling** | **95 min** |
 
-Cascade runs last because it is the likeliest to exhaust memory or run very slowly. A session stop there cannot remove the closing control. The cost is that Cascade is not bracketed by a later control.
+The clock starts at the first precheck. File hashing finishes before that. An outer timer enforces the ceiling and does not depend on HTTP timeouts. Each arm's limit includes loading (at most 3 minutes), stopping and reaping its server. Page-cache work happens during the rest before the arm.
 
-**Optional:** if at least 12 minutes remain before cleanup, start the fastest passing candidate once at 131,072 tokens and send one 4,096-token request. Reported only.
+An arm starts only if its full limit, every later arm and rest, and the cleanup still fit. Work skipped for time is **not measured**, not failed.
+
+Cascade runs last because it is the likeliest to exhaust memory or run very slowly, and a session stop there cannot remove the closing control. The cost is that no control follows it, so its speed result can only be provisional.
+
+**Optional:** if a two-minute rest, a 5-minute arm and the protected cleanup still fit, start the fastest candidate that passed (or passed provisionally) once at 131,072 tokens and send one 4,096-token request. Reported only.
 
 ## Speed measurement
 
@@ -89,19 +100,26 @@ Seeds are 101, 102, 103 and 104. The four prompts are disjoint slices of pinned 
 
 A request is valid only if the server confirms the prompt length, no truncation, exactly 128 generated tokens with end-of-text ignored, and the expected cache use. "Cold" means no reusable server prefix, so zero cached tokens. The second request of a pair must share the exact first 4,096 token IDs and reuse at least 4,000 of them. An invalid request makes that arm's speed invalid.
 
-Each request may take 150 seconds, or 1.5 times arm 1's 16K time if that is longer. A candidate that exceeds this has clearly missed the speed limit, and its remaining work is skipped.
+**Time caps.** In arm 1 a request may take 240 seconds. In later arms the cap is 150 seconds, or 1.5 times arm 1's 16K time if that is longer. The arm's own limit always applies. A capped request ends the arm. It leaves an **incomplete speed sample**, which cannot pass. It counts as a speed fail only if the elapsed times already prove a miss: the 16K request ran beyond its limit, or at least two of the three pairs did.
 
-**SSD reads for Qwen4 and Swift.** Disjoint text can still share n-gram rows, and later arms could find the table already cached. Before arms 2, 3 and 4, with no server running, drop only the table file's cached pages with `posix_fadvise(DONTNEED)` and check with `mincore` that at most 1% remain. This needs no root and is the only exception to the shared rule against cache flushes. If it does not work, record that and treat the choice between arms 2 and 3 as undecided, so "no draft" is used. For each phase record the server's major faults and read bytes. These are reported separately from swap and may include reads other than the table.
+**SSD reads for Qwen4 and Swift.** Disjoint text can still share n-gram rows, and a later arm could find the table already cached. To give arms 2, 3 and 4 a similar start:
+
+1. Before each of them, with no server or download touching the file, open the resolved table file and call `posix_fadvise(DONTNEED)` on all of it.
+2. Measure residency on the same inode with `mincore`, checking every return value. At most 1% may remain.
+3. Measure residency again after the warm-up and after the last request, without reading table data.
+
+This needs no root and is the only exception to the shared rule against cache flushes. It gives a similar starting state, not proven equal SSD conditions: the call is advisory, and 1% is still about 208 MiB. If the reset fails before an arm, that arm's speed is **inconclusive**. Record major faults and the server's read bytes for each phase, separately from swap. They cover all file reads, not only the table.
 
 ## Placement check
 
-Reading a layer count is not enough. From the server's per-tensor load log:
+The pinned server does not log a complete list of where each tensor went, so the check uses what it can show:
 
-- Every repeating-layer and output tensor of target and draft must be in a Vulkan buffer.
-- Only the token embedding and, for Qwen4 and Swift, the n-gram table may be on the CPU.
-- KV and recurrent-state buffers must be on Vulkan, and Flash Attention must be reported as enabled.
+- The log assigns every repeating layer and the output layer, for target and draft, to Vulkan.
+- The Vulkan and CPU weight-buffer totals each match, within 1%, the totals calculated beforehand from the GGUF tensor sizes. Only the token embedding and, for Qwen4 and Swift, the lazily read n-gram table are expected outside Vulkan. The driver's offline tests fix these expected totals per file, including any layer the runtime skips, such as an unused MTP layer.
+- KV and recurrent-state buffers are on Vulkan, and Flash Attention is reported as enabled.
+- There is no tensor-fallback message.
 
-Weight placement does not prove that every operation runs on the GPU. Record the scheduler's splits and any reported unsupported operations as well.
+A contradiction is a fail. Missing or ambiguous evidence is **inconclusive**. Neither proves that every operation ran on the GPU, so scheduler splits and unsupported-operation messages are recorded when the log shows them.
 
 ## Tool calls
 
@@ -109,15 +127,15 @@ The ten streamed single-tool probes and three simulated multi-turn loops from [`
 
 ## Decisions, fixed before any result
 
-**1. Is the control valid?** Arm 1 must pass placement, produce valid speed results with non-zero DFlash2 draft counts and pass all tool probes. Arm 5 must also give valid speed. For pair time and 16K time separately, the difference between arms 1 and 5, divided by their mean, must be at most 10%. If any of this fails, speed is **inconclusive** and no candidate passes. If arm 1 fails, the session ends there.
+**1. Is the control valid?** Arm 1 must pass placement, produce valid speed results with non-zero DFlash2 draft counts and pass all tool probes. Arm 5 must match arm 1's placement and effective settings, show its own non-zero DFlash2 draft counts and give valid speed. For pair time and 16K time separately, the difference between arms 1 and 5, divided by their mean, must be at most 10%. If any of this fails, speed is **inconclusive** and no candidate passes. If arm 1 fails, the session ends there.
 
-**2. Which Qwen4 setting?** Consider only arms with valid placement, settings, memory and speed. Use MTP if its pair time is at most 0.90 times the no-draft time, otherwise no draft. The 16K time plays no part. The choice is made before looking at tool results. If the chosen setting then fails a check, Qwen4 does not pass and the other arm is not substituted. If no draft fails to load, arms 3 and 4 are skipped as not measured. If only MTP is unusable, both models use no draft.
+**2. Which Qwen4 setting?** Consider only arms with valid placement, settings, memory and speed. Use MTP if its pair time is at most 0.90 times the no-draft time, otherwise no draft. The 16K time plays no part. The choice is made before looking at tool results. If the chosen setting then fails a check, Qwen4 does not pass and the other arm is not substituted. If no draft fails to load, arms 3 and 4 are skipped as not measured. If only MTP is unusable, or either arm's speed is inconclusive because the cache reset failed, both models use no draft. An inconclusive no-draft arm stays inconclusive for Qwen4.
 
 **3. Does a candidate pass?** All of these at 65,536 tokens, with Inkling's times being the mean of arms 1 and 5:
 
 | Check | Requirement |
 |---|---|
-| Placement | As defined above |
+| Placement | Confirmed as above |
 | Memory | Available memory never below 2 GiB, and zero server swap |
 | Tool calls | 10/10 probes and 3/3 loops |
 | Pair time | At most 1.25 times Inkling's |
@@ -125,13 +143,17 @@ The ten streamed single-tool probes and three simulated multi-turn loops from [`
 
 **Why 25%:** a somewhat slower model can still finish sooner if it needs fewer turns or less thinking. A much slower one is unlikely to. This is a judgement, not a measured threshold. A near miss is reported with its margin.
 
-Each candidate ends as **pass**, **fail**, **inconclusive** or **not measured**. A pass means "worth testing in the arenas", not "better than Inkling". A fail covers only this file, these settings and this build.
+Each candidate ends as **pass**, **fail**, **inconclusive** or **not measured**. Any proven miss is a fail, even if other evidence is incomplete.
+
+**Cascade** can reach at most a **provisional pass**. Its speed is compared with the same Inkling mean, but nothing shows the laptop was still stable during arm 6. A provisional pass allows an arena plan only if that plan first repeats Cascade's speed test between two matched Inkling controls. A miss is also provisional unless it exceeds the limit by more than a further 10%.
+
+A pass means "worth testing in the arenas", not "better than Inkling". A fail covers only this file, these settings and this build.
 
 ## Stops
 
 The [shared rules](../RUN_RULES.md) at `61a6e74` apply to conditions before the run, quiet period, power handling, `guard.py`, cleanup and reporting. The Muse model table, 40-second startup check and Pi steps do not. The rest between arms is two minutes instead of five.
 
-- **Candidate miss:** falling below 2 GiB, any server swap, a failed load, a slow request or a failed tool call. The arm ends or is marked, and the session continues once memory and swap have recovered.
+- **Candidate miss:** falling below 2 GiB, any server swap, a failed load, a capped request or a failed tool call. The arm ends or is marked, and the session continues once memory and swap have recovered.
 - **Hard stop:** any `guard.py` stop, missing telemetry, AC loss, a lock, an OOM kill or failed cleanup. The session ends. Finished arms keep their results, subject to decision 1.
 - **Attempts:** one per arm. No retries, extra settings or replacement files.
 
@@ -139,7 +161,7 @@ File reads from the mapped table must not be counted as swap-ins. `guard.py` use
 
 ## Offline work before the run
 
-The driver, plus tests with a fake server and no model for: every decision above and its boundaries, invalid and slow requests, cache-use checks, token identity between Qwen4 and Swift, placement parsing, the table link and page-cache check, reserved time, the outer ceiling, candidate misses versus hard stops, skipped arms and cleanup.
+The driver, plus tests with a fake server and no model for: every decision above and its boundaries, invalid and slow requests, cache-use checks, token identity between Qwen4 and Swift, placement evidence and expected buffer totals, the table link, the cache reset and its failure, incomplete speed samples, provisional results, reserved time, the outer ceiling, candidate misses versus hard stops, skipped arms and cleanup.
 
 ## Published results
 
