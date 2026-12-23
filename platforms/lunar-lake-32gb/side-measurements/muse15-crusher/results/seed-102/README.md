@@ -27,6 +27,6 @@ The single compaction followed turn 4 at **49,159 estimated tokens**. Two summar
 
 ## Health and cleanup
 
-Minimum available RAM **6.15 GiB**, peak measured server GTT **18.39 GiB**, and maximum health gap **8.22 s**. No swap or swap-ins. Median Xe GT0 active clock was **1,800 MHz** before turn 1 (38 samples, six `pl2`) and **1,400 MHz** during coding (1,633 samples, 1,533 `pl1`). The original `performance` profile was restored with no power holds, processes, listeners or inhibitors remaining after cleanup. RAPL was unavailable. The [score page](../README.md) documents the brief progress reads during the first summary.
+Minimum available RAM **6.15 GiB**, peak measured server GTT **18.39 GiB**, and maximum health gap **8.22 s**. No swap or swap-ins. Median Xe GT0 active clock was **1,850 MHz** before turn 1 (29 active samples; nine idle samples excluded, six `pl2` across all 38 samples) and **1,400 MHz** during coding (1,633 samples, 1,533 `pl1`). The original `performance` profile was restored with no power holds, processes, listeners or inhibitors remaining after cleanup. RAPL was unavailable. The [score page](../README.md) documents the brief progress reads during the first summary.
 
 [Request and health evidence](evidence.json) · [memory samples](memory.jsonl) · [Xe samples](xe.jsonl). Timestamps are relative to server launch.
