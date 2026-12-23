@@ -120,7 +120,7 @@ The pinned server does not log a complete list of where each tensor went, so the
 - The log assigns every repeating layer and the output layer, for target and draft, to Vulkan.
 - The Vulkan and CPU weight-buffer totals each match, within 1%, the totals calculated beforehand from the GGUF tensor sizes. Only the token embedding and, for Qwen4 and Swift, the lazily read n-gram table are expected outside Vulkan. The driver's offline tests fix these expected totals per file, including any layer the runtime skips, such as an unused MTP layer.
 - KV and recurrent-state buffers are on Vulkan, and Flash Attention is reported as enabled.
-- There is no tensor-fallback message.
+- There is no tensor-fallback message, except the one that moves only the token embedding from the Vulkan host buffer to plain CPU memory. Both are host memory, and Qwen4 printed this message in the first live check.
 
 A contradiction is a fail. Missing or ambiguous evidence is **inconclusive**. Neither proves that every operation ran on the GPU, so scheduler splits and unsupported-operation messages are recorded when the log shows them.
 

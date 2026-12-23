@@ -124,6 +124,14 @@ llama_kv_cache: Vulkan0 KV buffer size = 16.00 MiB
 llama_memory_recurrent: Vulkan0 RS buffer size = 8.00 MiB
 """
         placement.check_log(log, [model])
+        # Qwen4 printed this line in the first live check.
+        moved = ("done_getting_tensors: tensor 'token_embd.weight' (bf16) (and 0 others) cannot be used with "
+                 "preferred buffer type Vulkan_Host, using CPU instead\n")
+        placement.check_log(log + moved, [model])
+        for other in (moved.replace("0 others", "1 others"), moved.replace("token_embd", "blk.0.ffn_up_exps"),
+                      moved.replace("Vulkan_Host", "Vulkan0")):
+            with self.subTest(other=other), self.assertRaises(placement.Contradiction):
+                placement.check_log(log + moved + other, [model])
         for broken in (log.replace("layer   1 assigned to device Vulkan0", "layer   1 assigned to device CPU"),
                        log.replace("Vulkan0 RS", "CPU RS"),
                        log.replace("64.00 MiB", "62.00 MiB"),

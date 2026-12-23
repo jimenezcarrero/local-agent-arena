@@ -140,9 +140,17 @@ def load_modes(text):
     return re.findall(r"load_tensors: loading model tensors,[^\n]*\(load_mode = ([^)]+)\)", text)
 
 
+# The token embedding is expected in host memory. The loader reports a move from
+# the Vulkan host buffer to plain CPU memory when only this tensor is affected.
+HOST_EMBEDDING_MOVE = re.compile(
+    r"tensor 'token_embd\.weight' \(\w+\) \(and 0 others\) cannot be used with "
+    r"preferred buffer type Vulkan_Host, using CPU instead")
+
+
 def check_log(text, expected):
     """One loader section per target/draft; don't infer a missing section."""
-    if re.search(r"cannot be used with preferred buffer type|buffer type overridden|clamping to", text):
+    if re.search(r"cannot be used with preferred buffer type|buffer type overridden|clamping to",
+                 HOST_EMBEDDING_MOVE.sub("", text)):
         raise Contradiction("weight fallback or clamped configuration")
     sections = re.split(r"(?m)^.*load_tensors: loading model tensors,", text)[1:]
     if len(sections) != len(expected):
