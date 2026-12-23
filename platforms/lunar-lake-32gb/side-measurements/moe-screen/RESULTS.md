@@ -58,3 +58,30 @@ The error was in the client's validation, so the warm-up is evidence of
 loading and active draft proposals only. The driver stopped before the timed
 requests or tool probes. Arms 2–6 and the optional 131K check were not
 started. There was no retry.
+
+## 15-minute live check
+
+The owner separately approved one `--live-check` at
+`b4af17d707ca22dab8c8ad0b8756e31f51d77906`. It ended after **91.24 s**
+with cleanup verified. The guard stopped the session during Qwen4 plain
+loading. No full screen or retry ran.
+
+| Setup | Outcome |
+|---|---|
+| Inkling + DFlash2 | **Worked.** Placement and settings confirmed; ready in 6.96 s. The warm-up and both pair requests produced 32 tokens each. The 4,608-token follow-up reused 4,092 tokens. DFlash2 proposed tokens on all three requests; the single tool loop passed. Minimum sampled available memory: 8.12 GiB; zero sampled server swap. Setup elapsed: 68.20 s including reap. |
+| Qwen4 plain | **Hard stop at load.** The pinned table reset measured 0% resident before startup. The guard sampled 104,548 KiB of server swap, exceeding its 64 MiB limit. System swap-ins had risen by 37,657 pages from the session's first reading. No client requests or placement verification ran. |
+| Qwen4 + MTP | **Not reached.** |
+| Swift + MTP | **Not reached.** |
+| Cascade plain | **Not reached.** |
+
+The Qwen4 process was terminated and reaped. The exit code reflects the
+safety stop. The driver's final summary left Qwen4 plain marked “not
+reached” because the hard stop interrupted assignment of the arm result;
+the stop and health records show that the server had started. Cleanup
+verified that the ports and unit cgroup cleared, the inhibitors were
+released, and the original power profile matched without a corrective
+write. No kernel OOM was recorded.
+
+This confirms the repaired Inkling request path for the short check. It
+does not validate the candidate request paths, establish why Qwen4 swapped
+during load, or supply any full-screen speed or tool verdicts.
