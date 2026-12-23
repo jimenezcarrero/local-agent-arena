@@ -1,5 +1,7 @@
 # Runbook: Arduino VENTUNO Q — Qualcomm Dragonwing IQ8 (QCS8275), 16GB
 
+**Results:** [README.md](README.md). V0 and V1 are done; V2 has not been run.
+
 Instructions for an agent (or a person) continuing the campaign on this board.
 The methodology is the one in [`../../suite/`](../../suite/README.md); this
 file covers only what is specific to this machine and what to test here.
