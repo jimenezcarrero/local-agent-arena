@@ -256,9 +256,9 @@ class Handler(BaseHTTPRequestHandler):
             n = len(b["prompt"])
             cache = self.server.cache if b["cache_prompt"] else 0
             self.stream({"tokens": [1]}, dict(stop=True, stop_type="limit", truncated=self.server.truncated,
-                        tokens_evaluated=n, tokens_predicted=128,
+                        tokens_evaluated=n, tokens_predicted=b["n_predict"],
                         generation_settings=dict(b, **{"speculative.types": self.server.method}),
-                        timings=dict(cache_n=cache,prompt_n=n-cache,predicted_n=128,prompt_ms=100,
+                        timings=dict(cache_n=cache,prompt_n=n-cache,predicted_n=b["n_predict"],prompt_ms=100,
                                      predicted_ms=1000,draft_n=self.server.draft,draft_n_accepted=0)))
         elif self.path == "/v1/chat/completions":
             message = b["messages"][-1]
@@ -291,6 +291,25 @@ def fake_server():
 
 
 class FakeTransport(unittest.TestCase):
+    def test_live_check_requests_one_short_pair_and_one_tool_loop(self):
+        with fake_server() as fake, tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "corpus"
+            corpus.write_text("synthetic corpus")
+            config = dict(model="qwen", draft="none", tools=True, port=fake.server_port, corpus=str(corpus),
+                          request_cap=2, deadline=time.monotonic()+15, reasoning="low", live_check=True)
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = client.measure(config)
+                wrong = client.measure(dict(config, reference_ids="different"))
+            self.assertTrue(result["requests_valid"])
+            self.assertFalse(result["speed_valid"])
+            self.assertEqual((result["singles"], result["loops"]), (0, 1))
+            samples = [body for path, body in fake.requests if path == "/completion"]
+            self.assertEqual([(len(body["prompt"]), body["n_predict"]) for body in samples],
+                             [(512, 32), (4096, 32), (4608, 32)])
+            self.assertEqual(samples[1]["prompt"], samples[2]["prompt"][:4096])
+            self.assertEqual(sum(path == "/v1/chat/completions" for path, _ in fake.requests), 2)
+            self.assertIn("token IDs differ", wrong["invalid_reason"])
+
     def test_full_measurement_uses_disjoint_blocks_and_caches_only_followups(self):
         with fake_server() as fake, tempfile.TemporaryDirectory() as tmp:
             corpus = Path(tmp) / "corpus"
@@ -392,6 +411,43 @@ class FakeTransport(unittest.TestCase):
 
 
 class Rehearsal(unittest.TestCase):
+    def test_live_check_minimum_start_reserve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            health = type("Health", (), {"sample": lambda self, **_: None, "headroom": 22 * 1024**2})()
+            for budget, first in ((499, "qwen-plain"), (500, "inkling-first")):
+                run = driver.Runner(Path(tmp), {}, health, 100 + budget)
+                with (patch.object(time, "monotonic", return_value=100),
+                      patch.object(run, "arm", return_value={"capped_phase": "short-follow"}) as start,
+                      patch.object(run, "reset_table", return_value=True)):
+                    run.run_check()
+                self.assertEqual(start.call_args_list[0].args[0].name, first)
+                self.assertEqual(run.results[first]["status"], "not reached")
+                self.assertEqual(run.results[first]["step"], "short-follow")
+
+    def test_live_check_shares_budget_and_continues_after_control_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = 100
+            health = type("Health", (), {"sample": lambda self, **_: None, "headroom": 22 * 1024**2})()
+            run = driver.Runner(Path(tmp), {}, health, now + 740)
+            seen = []
+
+            def arm(arm, reset, *, check_end):
+                nonlocal now
+                seen.append((arm.name, arm.draft, check_end - now))
+                now += 60
+                if len(seen) == 1:
+                    return dict(step="load", setup="failed")
+                return dict(requests_valid=True, tools="pass")
+
+            with (patch.object(time, "monotonic", side_effect=lambda: now),
+                  patch.object(run, "arm", side_effect=arm),
+                  patch.object(run, "reset_table", return_value=True)):
+                run.run_check()
+            self.assertEqual([x[2] for x in seen], [340, 380, 420, 460, 500])
+            self.assertEqual(seen[3][:2], ("swift", "draft-mtp"))
+            self.assertEqual(run.results["inkling-first"]["status"], "failed")
+            self.assertEqual(run.results["cascade"]["status"], "worked")
+
     def test_schedule_runs_both_qwen_arms_and_cascade_after_control(self):
         with tempfile.TemporaryDirectory() as root:
             run = driver.Runner(Path(root), {}, None, time.monotonic()+rules.CEILING)

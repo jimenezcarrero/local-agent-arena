@@ -75,10 +75,10 @@ def boot_uptime():
     return float(Path("/proc/uptime").read_text().split()[0])
 
 
-def precheck(root, epoch):
+def precheck(root, epoch, *, live_check=False):
     uptime = boot_uptime()
     memory = meminfo()
-    if not 0 <= uptime < 1800 or os.sysconf("SC_PAGE_SIZE") != 4096:
+    if (not live_check and not 0 <= uptime < 1800) or os.sysconf("SC_PAGE_SIZE") != 4096:
         raise HardStop("fresh boot and expected page size required")
     if memory["SwapTotal"] - memory["SwapFree"] > 256 * 1024:
         raise HardStop("initial swap exceeds limit")
@@ -317,10 +317,7 @@ class Runner:
             self.health.sample()
             time.sleep(min(.1, remaining))
 
-    def rest(self, arm=None):
-        window_start = time.monotonic() + rules.REST - RECOVERY_WINDOW
-        self.health.arm = f"rest-before-{arm.name}" if arm else "rest"
-        self.health.sample(force=True)
+    def reset_table(self, arm, window_start, *, live_check=False):
         free_ports()
         reset = None
         if arm and arm.model in ("qwen", "swift"):
@@ -340,8 +337,19 @@ class Runner:
                     finally:
                         stop_owned(check, self.root / "stops.jsonl", window_start, grace=1,
                                    sample=self.health.sample)
-            except (TimeoutError, OSError, ValueError):
+            except TimeoutError:
+                if live_check:
+                    raise
                 reset = False
+            except (OSError, ValueError):
+                reset = False
+        return reset
+
+    def rest(self, arm=None):
+        window_start = time.monotonic() + rules.REST - RECOVERY_WINDOW
+        self.health.arm = f"rest-before-{arm.name}" if arm else "rest"
+        self.health.sample(force=True)
+        reset = self.reset_table(arm, window_start)
         self.rest_until(window_start)
         self.health.sample(force=True)
         start_ns = self.health.last_sample_ns
@@ -385,15 +393,18 @@ class Runner:
             time.sleep(.1)
         raise CandidateMiss("load deadline")
 
-    def arm(self, arm, reset=None, *, fit=False):
+    def arm(self, arm, reset=None, *, fit=False, check_end=None):
         folder = self.root / arm.name
         folder.mkdir()
         self.health.arm = arm.name
         start = time.monotonic()
-        end = min(start + arm.seconds, self.cutoff)
+        live_check = check_end is not None
+        end = min(check_end if live_check else start + arm.seconds, self.cutoff)
         work_end = end - rules.REAP - 3
         context = 131072 if fit else 65536
         result = dict(status="attempted", setup="unknown")
+        if live_check:
+            result["step"] = "load"
         if reset is not None:
             result["cache_reset"] = reset
         args = server_command(self.manifest, arm, context, self.port)
@@ -411,6 +422,8 @@ class Runner:
                 self.health.sample(force=True)
                 self.ready(process, min(start + rules.LOAD, work_end))
                 self.health.sample(force=True)
+                if live_check:
+                    result["step"] = "placement/settings"
                 result["load_s"] = time.monotonic() - start
                 result["load_io"] = client.io_counters(process.pid)
                 expected = self.manifest["totals"][arm.model][arm.draft]
@@ -423,9 +436,11 @@ class Runner:
                 result["setup"] = "confirmed"
                 if table:
                     result["table_mapped"] = True
-                request_cap = (240 if arm == rules.ARMS[0] else
+                request_cap = (max(0, work_end - time.monotonic()) if live_check else
+                               240 if arm == rules.ARMS[0] else
                                max(150, 1.5 * self.results["inkling-first"]["long"]))
                 config = dict(model=arm.model, draft=arm.draft, tools=arm.tools, fit=fit, pid=process.pid,
+                              live_check=live_check,
                               port=self.port, deadline=work_end - 2, request_cap=request_cap,
                               corpus=str(self.corpus), table=table, table_identity=self.health.inputs.get(table),
                               reasoning=result["signature"]["reasoning"],
@@ -450,6 +465,10 @@ class Runner:
                     result["setup"] = "failed"
                 if "load_s" not in result:
                     result["load_failed"] = True
+                if live_check and str(error) == "load deadline":
+                    result["capped_phase"] = "load"
+                elif live_check and result["memory_miss"]:
+                    result["step"] = "memory"
             except placement.Contradiction as error:
                 result.update(setup="failed", reason=str(error))
             except (placement.Ambiguous, client.Invalid, KeyError) as error:
@@ -481,11 +500,57 @@ class Runner:
                 self.health.sample(force=True)
         return result
 
-    def run(self):
+    def prepare_corpus(self):
         source_paths = pins.git(pins.REPO, "ls-files", "suite").splitlines()
         files = [pins.REPO / path for path in source_paths
                  if "/fixtures/" not in path and Path(path).suffix in (".sh", ".py", ".md")]
         self.corpus.write_text("\n".join(path.read_text() for path in files))
+
+    def run_check(self):
+        setup_budget = rules.CHECK_CEILING - rules.CHECK_PRECHECK - rules.CHECK_CLEANUP
+        self.cutoff = min(self.cutoff, time.monotonic() + setup_budget)
+        self.prepare_corpus()
+        setups = (*rules.ARMS[:3], replace(rules.ARMS[3], draft="draft-mtp"), rules.ARMS[-1])
+        self.results = {arm.name: dict(status="not reached", step="start") for arm in setups}
+        for index, arm in enumerate(setups):
+            end = self.cutoff - rules.CHECK_MINIMUM * (len(setups) - index - 1)
+            if end - time.monotonic() < rules.CHECK_MINIMUM:
+                continue
+            self.health.arm = f"recovery-before-{arm.name}"
+            start_limit = end - rules.REAP - 3
+            while True:
+                self.health.sample(force=True)
+                if self.health.headroom >= 22 * 1024**2:
+                    break
+                if time.monotonic() >= start_limit:
+                    self.results[arm.name]["step"] = "memory recovery"
+                    return
+                self.rest_until(min(start_limit, time.monotonic() + 1))
+            try:
+                reset = self.reset_table(arm, start_limit, live_check=True)
+            except TimeoutError:
+                self.results[arm.name]["step"] = "cache reset"
+                continue
+            if reset is False:
+                self.results[arm.name] = dict(status="failed", step="cache reset")
+                continue
+            if time.monotonic() >= start_limit:
+                self.results[arm.name]["step"] = "load"
+                continue
+            result = self.arm(arm, reset, check_end=end)
+            if result.get("capped_phase"):
+                result.update(status="not reached", step=result["capped_phase"])
+            elif (result.get("requests_valid") and result.get("tools") == "pass"
+                  and not result.get("memory_miss") and not result.get("residency_incomplete")):
+                result.update(status="worked", step="complete")
+            else:
+                result["status"] = "failed"
+                if result.get("residency_incomplete"):
+                    result["step"] = "after-last-request residency"
+            self.results[arm.name] = result
+
+    def run(self):
+        self.prepare_corpus()
         chosen = None
         for i, original in enumerate(rules.ARMS):
             arm = original
@@ -559,7 +624,7 @@ def check_unit_limits(runtime, unit_name):
     return limits
 
 
-def worker(root, state, end, epoch, runtime):
+def worker(root, state, end, epoch, runtime, *, live_check=False):
     # An expiring unit only stops the current arm and begins cleanup.
     def terminate(*_):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -571,28 +636,31 @@ def worker(root, state, end, epoch, runtime):
     power.persist(state / "worker.pid", os.getpid())
     power.persist(root / "unit-limits.json", check_unit_limits(runtime, state.name + ".service"))
     uptime = boot_uptime()
-    if not 0 <= uptime < 1800:
+    if not live_check and not 0 <= uptime < 1800:
         raise HardStop("unit started outside fresh boot window")
     power.persist(root / "unit-uptime.json", {"seconds": uptime})
     with idle_hold.hold() as idle:
         health = Health(root, state, inputs, idle, epoch)
-        run = Runner(root, manifest, health, end - rules.CLEANUP)
+        run = Runner(root, manifest, health, end - (rules.CHECK_CLEANUP if live_check else rules.CLEANUP))
         failure = None
         try:
             health.sample(force=True)
-            run.run()
+            run.run_check() if live_check else run.run()
         except Exception as error:
             failure = error
             append(root / "hard-stops.jsonl", event="worker-stop", ns=time.monotonic_ns(), reason=str(error))
             raise
         finally:
-            baseline, verdicts = run.summary()
-            power.persist(root / "summary.json", dict(arms=run.results, inkling_reference=baseline,
-                                                      verdicts=verdicts, stopped=failure is not None))
+            summary = dict(arms=run.results, stopped=failure is not None)
+            if not live_check:
+                baseline, verdicts = run.summary()
+                summary.update(inkling_reference=baseline, verdicts=verdicts)
+            power.persist(root / "summary.json", summary)
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "worker":
-        worker(Path(sys.argv[2]), Path(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5]), int(sys.argv[6]))
+        worker(Path(sys.argv[2]), Path(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5]), int(sys.argv[6]),
+               live_check="--live-check" in sys.argv[7:])
     elif sys.argv[1] == "residency":
         print(json.dumps({"residency": placement.table_residency(sys.argv[2], json.loads(sys.argv[3]), evict=True)}))

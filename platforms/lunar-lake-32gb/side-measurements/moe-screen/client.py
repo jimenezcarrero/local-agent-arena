@@ -120,11 +120,11 @@ def verify_sampling(actual, expected):
         raise Invalid("effective sampler differs")
 
 
-def completion(server, tokens, seed, sampler, timeout, *, follow=False, draft="none"):
+def completion(server, tokens, seed, sampler, timeout, *, follow=False, draft="none", outputs=128):
     first = None
     final = None
     start = time.monotonic()
-    body = dict(prompt=tokens, seed=seed, n_predict=128, ignore_eos=True,
+    body = dict(prompt=tokens, seed=seed, n_predict=outputs, ignore_eos=True,
                 cache_prompt=follow, stream=True, **sampler)
     with cap(timeout):
         for event in server.events("/completion", body, timeout):
@@ -139,7 +139,7 @@ def completion(server, tokens, seed, sampler, timeout, *, follow=False, draft="n
             or final.get("stop_type") != "limit" or final.get("tokens_evaluated") != len(tokens)):
         raise Invalid("invalid terminal completion evidence")
     settings = final["generation_settings"]
-    verify_sampling(settings, dict(seed=seed, n_predict=128, **sampler))
+    verify_sampling(settings, dict(seed=seed, n_predict=outputs, **sampler))
     if settings.get("ignore_eos") is not True:
         raise Invalid("EOT was not ignored")
     methods = settings.get("speculative.types")
@@ -150,7 +150,7 @@ def completion(server, tokens, seed, sampler, timeout, *, follow=False, draft="n
         raise Invalid("effective speculative type differs")
     timings = final["timings"]
     cached, prompt, output = (timings[k] for k in ("cache_n", "prompt_n", "predicted_n"))
-    if any(type(n) is not int for n in (cached, prompt, output)) or output != 128 or final["tokens_predicted"] != 128:
+    if any(type(n) is not int for n in (cached, prompt, output)) or output != outputs or final["tokens_predicted"] != outputs:
         raise Invalid("bad prompt/output counts")
     if cached + prompt != len(tokens) or not (4000 <= cached <= 4096 if follow else cached == 0):
         raise Invalid("unverified prefix reuse")
@@ -208,9 +208,9 @@ def tool_reply(server, messages, sampler, timeout, reasoning=None):
                         reasoning_content="".join(reasoning) or None, tool_calls=list(calls.values()))
 
 
-def probe_tools(server, sampler, timeout, result, reasoning=None):
+def probe_tools(server, sampler, timeout, result, reasoning=None, *, smoke=False):
     results = []
-    for index in range(13):
+    for index in (range(10, 11) if smoke else range(13)):
         loop = index >= 10
         args = {"path": f"src/note {index}.py", "old": f'print("old {index}")',
                 "new": f'print("new {index}")\n# C:\\notes\\{index}'}
@@ -236,7 +236,8 @@ def probe_tools(server, sampler, timeout, result, reasoning=None):
         results.append(good)
         if not good:
             result["tools"] = "fail"
-        result.update(singles=sum(results[:10]), loops=sum(results[10:]), tools_completed=len(results))
+        result.update(singles=0 if smoke else sum(results[:10]),
+                      loops=sum(results if smoke else results[10:]), tools_completed=len(results))
         emit(phase="tools", case=index, verdict="pass" if good else "fail")
     if all(results):
         result["tools"] = "pass"
@@ -258,10 +259,12 @@ def measure(config):
     draft = config["draft"]
     table, inode = config.get("table"), config.get("table_identity")
     pid = config.get("pid")
+    smoke = config.get("live_check", False)
 
     def collect(label, ids, seed, follow=False):
         before = io_counters(pid) if pid else {}
-        row = completion(server, ids, seed, sampler, timeout(), follow=follow, draft=draft)
+        row = completion(server, ids, seed, sampler, timeout(), follow=follow, draft=draft,
+                         outputs=32 if smoke else 128)
         after = io_counters(pid) if pid else {}
         emit(phase=label, seed=seed, **row, **{k: after[k] - before[k] for k in before})
         return row
@@ -273,6 +276,8 @@ def measure(config):
             ids = server.json("/tokenize", dict(content=Path(config["corpus"]).read_text(),
                                                 add_special=False, parse_special=False))["tokens"]
         blocks = prompt_blocks(ids) if not config.get("fit") else [ids[:4096]]
+        if smoke:
+            blocks = blocks[:2]
         if len(blocks[0]) < (4096 if config.get("fit") else 512):
             raise Invalid("insufficient prompt tokens")
         result["prompt_ids_sha256"] = identity(blocks)
@@ -281,37 +286,46 @@ def measure(config):
         if config.get("fit"):
             result["fit"] = collect("fit", blocks[0], 101)
             return result
-        collect("warmup", blocks[0], 100)
+        pending = "warmup" if smoke else ""
+        warmup = collect("warmup", blocks[0], 100)
         if table:
+            if smoke:
+                pending = "after-warmup residency"
             with cap(timeout()):
                 emit(phase="after-warmup", residency=table_residency(table, inode))
-        proposals = 0
-        for seed, pair in zip((101, 102, 103), blocks[1:4], strict=True):
-            pending, started = "pair", time.monotonic()
+        proposals = warmup["proposed"] if smoke else 0
+        for seed, pair in enumerate(blocks[1:4], 101):
+            pending, started = ("short-cold" if smoke else "pair"), time.monotonic()
             cold = collect("short-cold", pair[:4096], seed)
+            if smoke:
+                pending = "short-follow"
             follow = collect("short-follow", pair, seed, True)
             proposals += cold["proposed"] + follow["proposed"]
             result["pairs"].append(cold["seconds"] + follow["seconds"])
-        pending, started = "long", time.monotonic()
-        long = collect("long-cold", blocks[4], 104)
-        result["long"] = long["seconds"]
-        proposals += long["proposed"]
-        pending = ""
+        if not smoke:
+            pending, started = "long", time.monotonic()
+            long = collect("long-cold", blocks[4], 104)
+            result["long"] = long["seconds"]
+            proposals += long["proposed"]
+        pending = "draft counts" if smoke else ""
         if draft != "none" and not proposals:
             raise Invalid("no draft proposals in measured requests")
-        result["speed_valid"] = True
+        result["speed_valid"] = not smoke
+        if smoke:
+            result["requests_valid"] = True
+            pending = "tool loop"
         if config["tools"]:
             reasoning = config.get("reasoning")
             if reasoning not in ("low", "thinking-on"):
                 result.update(tools="inconclusive", tool_reason="template does not confirm low effort or no levels")
             else:
                 try:
-                    probe_tools(server, sampler, timeout, result, reasoning)
+                    probe_tools(server, sampler, timeout, result, reasoning, smoke=smoke)
                 except Invalid as error:
                     result.update(tools="fail", invalid_reason=str(error))
     except TimeoutError:
         result["capped_phase"] = pending or ("tools" if result["speed_valid"] else "setup or warm-up")
-        if pending:
+        if pending and not smoke:
             elapsed = time.monotonic() - started
             result.update({"censored_pairs": [elapsed]} if pending == "pair" else {"censored_long": elapsed})
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -319,6 +333,8 @@ def measure(config):
         if isinstance(error, Invalid):
             result["invalid_reason"] = str(error)
     finally:
+        if smoke:
+            result["step"] = pending or "tokenization"
         if table:
             try:
                 # The driver leaves a separate two-second evidence/reap margin.

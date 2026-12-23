@@ -18,7 +18,7 @@ import rules
 HERE = Path(__file__).resolve().parent
 
 
-def unit_command(root, state, deadline, epoch, now):
+def unit_command(root, state, deadline, epoch, now, *, live_check=False):
     # Leave 45 s for service stop, 45 s for ExecStopPost and 30 s for
     # the outer checks, even if the Python worker fails to observe its timer.
     runtime = int(deadline - now - 120)
@@ -33,7 +33,8 @@ def unit_command(root, state, deadline, epoch, now):
             "systemd-inhibit", "--what=idle:sleep:handle-lid-switch", "--why=" + power.TAG,
             "powerprofilesctl", "launch", "--profile", "performance", "--appid", power.TAG,
             "--reason", "Attended local MoE screen", sys.executable, "-Bu", str(HERE / "driver.py"),
-            "worker", str(root), str(state), str(deadline), str(epoch), str(runtime)]
+            "worker", str(root), str(state), str(deadline), str(epoch), str(runtime),
+            *(["--live-check"] if live_check else [])]
 
 
 def verify_cleanup(root, state, uptime_state, epoch):
@@ -62,8 +63,9 @@ def verify_cleanup(root, state, uptime_state, epoch):
         bus.close()
 
 
-def run(root, revision):
-    if not re.fullmatch(r"[a-f0-9]{40}", revision) or (root / "approved").read_text().strip() != revision:
+def run(root, revision, *, live_check=False):
+    approval = root / ("check-approved" if live_check else "approved")
+    if not re.fullmatch(r"[a-f0-9]{40}", revision) or approval.read_text().strip() != revision:
         raise RuntimeError("exact commit approval required")
     pins.verify_checkout(pins.REPO, revision)
     if (root / "started").exists():
@@ -72,7 +74,9 @@ def run(root, revision):
     inputs = pins.verify_manifest(manifest)
     pins.verify_checkout(pins.REPO, revision)
     origin, epoch = time.monotonic(), time.time()
-    deadline = origin + rules.CEILING
+    ceiling = rules.CHECK_CEILING if live_check else rules.CEILING
+    precheck_seconds = rules.CHECK_PRECHECK if live_check else rules.PRECHECK
+    deadline = origin + ceiling
     with tempfile.TemporaryDirectory(prefix="moe-screen-", dir=f"/run/user/{os.getuid()}") as tmp:
         state = Path(tmp)
         power.persist(state / "inputs.json", inputs)
@@ -93,17 +97,17 @@ def run(root, revision):
                 if watch.poll() is not None or time.monotonic() >= watchdog:
                     raise RuntimeError("power observer did not start")
                 time.sleep(.025)
-            uptime, awake = driver.precheck(root, epoch)
+            uptime, awake = driver.precheck(root, epoch, live_check=True) if live_check else driver.precheck(root, epoch)
             with driver.idle_hold.hold() as check:
                 check()
                 driver.desktop()
-            if power.current(state)["stage"] != "before" or time.monotonic() > origin + rules.PRECHECK:
+            if power.current(state)["stage"] != "before" or time.monotonic() > origin + precheck_seconds:
                 raise RuntimeError("precheck deadline or power baseline drift")
-            if not 0 <= driver.boot_uptime() < 1800:
+            if not live_check and not 0 <= driver.boot_uptime() < 1800:
                 raise RuntimeError("fresh boot window elapsed during precheck")
-            command = unit_command(root, state, deadline, epoch, time.monotonic())
+            command = unit_command(root, state, deadline, epoch, time.monotonic(), live_check=live_check)
             (root / "started").touch(exist_ok=False)
-            power.persist(root / "precheck.json", dict(uptime_s=uptime, budget_s=rules.CEILING))
+            power.persist(root / "precheck.json", dict(uptime_s=uptime, budget_s=ceiling, live_check=live_check))
             invoked = True
             result = subprocess.run(command, stdout=subprocess.DEVNULL, check=False)
             status["unit_rc"] = result.returncode
@@ -137,7 +141,7 @@ def run(root, revision):
                 watch.kill()
                 status["observer_rc"] = watch.wait(timeout=1)
             status["elapsed_s"] = time.monotonic() - origin
-            if status["observer_rc"] or status["elapsed_s"] > rules.CEILING:
+            if status["observer_rc"] or status["elapsed_s"] > ceiling:
                 status["cleanup"] = "unverified"
             power.persist(root / "complete.json", status)
         if status["cleanup"] != "verified":
@@ -150,5 +154,6 @@ if __name__ == "__main__":
     parser.add_argument("run_directory", type=Path)
     parser.add_argument("revision")
     parser.add_argument("--attended", action="store_true", required=True)
+    parser.add_argument("--live-check", action="store_true")
     args = parser.parse_args()
-    run(pins.private_root(args.run_directory), args.revision)
+    run(pins.private_root(args.run_directory), args.revision, live_check=args.live_check)
