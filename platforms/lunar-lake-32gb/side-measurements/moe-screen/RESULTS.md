@@ -85,3 +85,26 @@ write. No kernel OOM was recorded.
 This confirms the repaired Inkling request path for the short check. It
 does not validate the candidate request paths, establish why Qwen4 swapped
 during load, or supply any full-screen speed or tool verdicts.
+
+## Second live check
+
+The owner approved one `--live-check` at `0679c584cb56ee35b89b31d1f49dc5d2e3660b18`, run by Claude because OpenCode was at its usage limit. The last two fixes in that commit had not been independently reviewed. It started within 30 minutes of a reboot and finished in **412 s** with cleanup verified. No stop, retry or full screen.
+
+| Order | Setup | Outcome | Load | Lowest available memory | Highest server GPU memory |
+|---:|---|---|---:|---:|---:|
+| 1 | Qwen4 plain | **Worked** | 14.6 s | 8.09 GiB | 16.75 GiB |
+| 2 | Inkling + DFlash2 | **Worked** | 7.1 s | 8.74 GiB | 15.62 GiB |
+| 3 | Qwen4 + MTP | **Failed at the tool loop** | 8.8 s | 5.87 GiB | 18.16 GiB |
+| 4 | Swift + MTP | **Failed at the tool loop** | 10.6 s | 6.62 GiB | 18.16 GiB |
+| 5 | Cascade plain | **Worked** | 11.1 s | 7.11 GiB | 18.26 GiB |
+
+- **Loading:** every model resolved to load mode `none`, and placement passed for all five. There was no server swap and no system swap-in or swap-out. The load log had no errors, and its largest gap was 0.85 s.
+- **Requests:** the warm-up and both pair requests were valid in every setup. Each follow-up reused 4,092 tokens. DFlash2 and both MTP setups proposed and accepted draft tokens. Both Qwen4 setups and Swift received identical token IDs.
+- **Lazy table:** mapped for all three setups. Residency was at most 1% after each reset and about 1.4% after the last request.
+- **Tool loop:** all five setups made the tool call correctly. After the simulated result, Qwen4 with MTP and Swift replied with the whole JSON object instead of only the receipt value the prompt asked for. This is an instruction-following miss by the models, not a malformed call or a client error. It is one sample per setup and does not show that MTP caused it.
+
+### What it says about the first check
+
+Memory kept by the GPU driver was still there before Inkling (11.8 GiB) and before Qwen4 with MTP (14.8 GiB). It fell to about 2.0 and 1.2 GiB as those models loaded, without swap, so the next model can reuse it. The forced `--load-mode mmap` is therefore the likelier cause of the first stop. This is not proven: the order also changed, and Qwen4 plain was not repeated after Inkling.
+
+Nothing here is a speed result or a screen verdict.
