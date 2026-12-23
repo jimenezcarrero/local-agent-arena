@@ -175,21 +175,22 @@ The first full run stopped on a bug that offline tests could not see, because th
 2. One pair: 4,096 tokens, then the same tokens extended to 4,608, which must reuse at least 4,000.
 3. One tool loop: a tool call, then a reply to the simulated result.
 
-Requests 1 and 2 generate 32 tokens instead of 128; every other check in the client is unchanged. Placement, mapped-table, draft-count and memory checks run as in the full run. The page-cache reset also runs before Qwen4 and Swift, to test that code.
+Requests 1 and 2 generate 32 tokens instead of 128; every other check in the client is unchanged. Placement, mapped-table, draft-count and memory checks run as in the full run. Both Qwen4 setups and Swift must receive identical token IDs, compared with the full run's digest check. The page-cache reset also runs before Qwen4 and Swift, to test that code.
 
 | Item | Time |
 |---|---:|
 | Prechecks | 40 s |
-| Five setups, 160 s each including load and stop | 800 s |
-| Protected cleanup | 60 s |
+| Five setups, one shared budget | 740 s |
+| Protected cleanup | 120 s |
 | **Ceiling** | **15 min** |
 
+- **Shared setup budget:** a setup may use what is left of the 740 seconds minus 100 seconds for each setup still to come. The first may therefore use up to 340 seconds, and time saved carries over. This includes recovery, cache reset, load, requests and 33 seconds reserved for stopping and reaping the server. A setup starts only if at least 100 seconds are left. All five may not finish every request, and that is reported.
 - **Conditions:** no reboot needed. AC power, apps closed, the owner's presence and at least 22 GiB of available plus GPU-reclaimable memory before the first start. Power hold, idle hold, `guard.py`, hard stops and verified cleanup are as in the full run. File hashing finishes before the clock starts.
-- **Between setups:** no two-minute rest. Continue as soon as 22 GiB is free again, within the next setup's 160 seconds. If it is not, end the check.
+- **Between setups:** no two-minute rest. Continue as soon as 22 GiB is free again, within the next setup's time. If it is not, end the check.
 - **One setup fails:** record which step failed, stop that server and go on to the next. This includes Inkling, unlike in the full run. There are no retries.
 - **Outcome per setup:** worked, failed at a named step, or not reached. A setup that runs out of time is "not reached" from that step on.
 
-**What it can decide:** a mistake in our code is fixed and retested offline before asking for the full run. If a setup's live path was never exercised after a fix, that is stated when asking. If a model itself fails to load, breaks a memory limit or fails the tool loop, that is reported and the owner decides whether it stays in the full run. Request times may be used only to check that the arms fit their limits. Nothing here counts towards a pass, a speed result or the Qwen4 draft choice.
+**What it can decide:** a mistake in our code is fixed and retested offline before asking for the full run. If a setup's live path was never exercised after a fix, that is stated when asking. If a model itself fails to load, breaks a memory limit or fails the tool loop, that is reported and the owner decides whether it stays in the full run. Request times may be used only to check that the arms fit their limits. A clean check does not test the 16K request, 128-token replies, the other tool probes, Swift without a draft or control drift, and it does not prove that the full run fits in 95 minutes. Nothing here counts towards a pass, a speed result or the Qwen4 draft choice.
 
 ## Offline work before the run
 
