@@ -193,44 +193,46 @@ def memory_components(memory):
 
 @contextmanager
 def watch_load(path, process):
-    """Keep load telemetry independent of potentially blocking readiness checks."""
+    """Record load memory as evidence only. Health and its guard own every stop."""
     stop = threading.Event()
-    errors = []
+    state = dict(samples=0, errors=0, max_gap_s=0.0, finished=False)
+    last = time.monotonic_ns()
 
     def collect():
-        last = None
-        try:
-            while not stop.is_set() and process.poll() is None:
-                now = time.monotonic_ns()
+        nonlocal last
+        while not stop.is_set() and process.poll() is None:
+            try:
+                # Stamped after the read, so one slow read already shows as a gap.
+                row = dict(**server_memory(Path("/proc") / str(process.pid)),
+                           **memory_components(meminfo()), ns=time.monotonic_ns())
+                gap = (row["ns"] - last) / 10**9
+                state["max_gap_s"] = max(state["max_gap_s"], gap)
+                if gap > 1:
+                    append(path, ns=row["ns"], event="gap", seconds=gap)
+                append(path, **row)
+                state["samples"] += 1
+                last = row["ns"]
+            except Exception as error:
+                # An exiting server loses VmSwap before it can be reaped.
+                state["errors"] += 1
                 try:
-                    row = server_memory(Path("/proc") / str(process.pid))
-                except (OSError, KeyError):
-                    if process.poll() is not None:
-                        return
-                    raise
-                append(path, ns=now, **memory_components(meminfo()), **row)
-                if last is not None and now - last > 10**9:
-                    raise HardStop("load telemetry gap")
-                last = now
-                stop.wait(.5)
-        except Exception as error:
-            errors.append(error)
+                    append(path, ns=time.monotonic_ns(), event="error", reason=repr(error))
+                except OSError:
+                    pass
+            stop.wait(.5)
+        state["finished"] = True
 
     thread = threading.Thread(target=collect, daemon=True)
+    report = {}
     thread.start()
-
-    def check():
-        if errors:
-            raise HardStop("load telemetry failed") from errors[0]
-
     try:
-        yield check
+        yield report
     finally:
         stop.set()
         thread.join(timeout=1)
-        if thread.is_alive():
-            raise HardStop("load telemetry did not stop")
-        check()
+        report.update(state)
+        # A stretch without samples at the end, or a stuck read, is a gap too.
+        report["max_gap_s"] = max(report["max_gap_s"], (time.monotonic_ns() - last) / 10**9)
 
 
 def read_if_present(path):
@@ -439,9 +441,8 @@ class Runner:
             self.sample_requests(server, live_check=live_check)
             time.sleep(.075)
 
-    def ready(self, process, deadline, *, check=lambda: None):
+    def ready(self, process, deadline):
         while time.monotonic() < deadline:
-            check()
             if process.poll() is not None:
                 self.health.pid = None
                 self.health.sample(force=True)
@@ -489,10 +490,12 @@ class Runner:
             self.health.pid = process.pid
             worker = None
             try:
-                monitor = watch_load(folder / "load-memory.jsonl", process) if live_check else nullcontext(lambda: None)
-                with monitor as check:
+                monitor = watch_load(folder / "load-memory.jsonl", process) if live_check else nullcontext()
+                with monitor as telemetry:
+                    if live_check:
+                        result["load_telemetry"] = telemetry
                     self.health.sample(force=True)
-                    self.ready(process, min(start + rules.LOAD, work_end), check=check)
+                    self.ready(process, min(start + rules.LOAD, work_end))
                 self.health.sample(force=True)
                 if live_check:
                     result["step"] = "placement/settings"

@@ -477,6 +477,53 @@ class Rehearsal(unittest.TestCase):
             self.assertTrue({"available_kib", "gpu_reclaim_kib", "gpu_active_kib", "page_cache_kib",
                              "swap_used_kib", "server_gtt_kib", "server_swap_kib"} <= row.keys())
 
+    def test_load_telemetry_records_problems_without_stopping(self):
+        read = driver.server_memory
+
+        def slow(proc):
+            time.sleep(1.1)
+            return read(proc)
+
+        def exiting(_):
+            raise KeyError("VmSwap")
+
+        for name, reader in (("slow", slow), ("exiting", exiting)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "load-memory.jsonl"
+                with subprocess.Popen(["sleep", "60"]) as proc:
+                    try:
+                        with patch.object(driver, "server_memory", side_effect=reader):
+                            # The guard's reason must survive a telemetry problem.
+                            with self.assertRaisesRegex(driver.HardStop, "server swap limit"):
+                                with driver.watch_load(path, proc) as report:
+                                    time.sleep(1.3)
+                                    raise driver.HardStop("server swap limit")
+                    finally:
+                        proc.kill()
+                events = [json.loads(line).get("event") for line in path.read_text().splitlines()]
+                self.assertGreater(report["max_gap_s"], 1)
+                if name == "slow":
+                    self.assertGreaterEqual(report["samples"], 1)
+                    self.assertIn("gap", events)
+                else:
+                    self.assertEqual(report["samples"], 0)
+                    self.assertGreaterEqual(report["errors"], 2)
+                    self.assertTrue(report["finished"])
+                    self.assertEqual(set(events), {"error"})
+
+    def test_load_telemetry_reports_a_stuck_reader(self):
+        release = threading.Event()
+        with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(["sleep", "60"]) as proc:
+            try:
+                with patch.object(driver, "server_memory", side_effect=lambda _: release.wait(5) and {}):
+                    with driver.watch_load(Path(tmp) / "load-memory.jsonl", proc) as report:
+                        time.sleep(.1)
+                    self.assertFalse(report["finished"])
+                    self.assertGreater(report["max_gap_s"], 1)
+            finally:
+                release.set()
+                proc.kill()
+
     def test_interrupted_setup_keeps_partial_result_and_stops(self):
         with tempfile.TemporaryDirectory() as tmp:
             class Health:
