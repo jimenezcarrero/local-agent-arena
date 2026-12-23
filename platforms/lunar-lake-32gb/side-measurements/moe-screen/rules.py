@@ -6,10 +6,11 @@ MINUTE = 60
 PRECHECK = 5 * MINUTE
 REST = 2 * MINUTE
 CLEANUP = 7 * MINUTE
-CEILING = 95 * MINUTE
+CEILING = 115 * MINUTE
 FIT = 5 * MINUTE
 REAP = 33
 LOAD = 3 * MINUTE
+SINGLES = 10
 CHECK_CEILING = 900
 CHECK_PRECHECK = 40
 CHECK_CLEANUP = 120
@@ -26,12 +27,12 @@ class Arm:
 
 
 ARMS = (
-    Arm("inkling-first", "inkling", "draft-dflash2", 720),
-    Arm("qwen-plain", "qwen", "none", 720),
-    Arm("qwen-mtp", "qwen", "draft-mtp", 720),
-    Arm("swift", "swift", "chosen", 720),
+    Arm("inkling-first", "inkling", "draft-dflash2", 960),
+    Arm("qwen-plain", "qwen", "none", 960),
+    Arm("qwen-mtp", "qwen", "draft-mtp", 960),
+    Arm("swift", "swift", "chosen", 960),
     Arm("inkling-last", "inkling", "draft-dflash2", 480, False),
-    Arm("cascade", "cascade", "none", 720),
+    Arm("cascade", "cascade", "none", 960),
 )
 
 
@@ -60,7 +61,7 @@ def draft_choice(plain, mtp):
 
 
 def reference(first, last):
-    if not (eligible(first) and eligible(last) and first.get("tools") == "pass"):
+    if not (eligible(first) and eligible(last)):
         return None
     if first.get("signature") is None or first["signature"] != last.get("signature"):
         return None
@@ -70,10 +71,26 @@ def reference(first, last):
     return means
 
 
-def verdict(result, baseline, *, provisional=False):
+def tool_verdict(probes, control):
+    """At least as many correct as the control, on the probes the control completed."""
+    if not control:
+        return "inconclusive"
+    result = "pass"
+    for group in (slice(0, SINGLES), slice(SINGLES, None)):
+        reference, observed = control[group], probes[:len(control)][group]
+        needed, correct = sum(reference), sum(observed)
+        if correct + len(reference) - len(observed) < needed:
+            return "fail"
+        if correct < needed:
+            result = "inconclusive"
+    return result
+
+
+def verdict(result, baseline, control_probes, *, provisional=False):
     if result.get("status") == "not measured":
         return "not measured"
-    if result.get("setup") == "failed" or result.get("memory_miss") or result.get("tools") == "fail":
+    tools = tool_verdict(result.get("probes", []), control_probes)
+    if result.get("setup") == "failed" or result.get("memory_miss") or tools == "fail":
         return "fail"
     if baseline is None:
         return "inconclusive"
@@ -92,6 +109,6 @@ def verdict(result, baseline, *, provisional=False):
         missed = sample[0] > limit_pair or sample[1] > limit_long
     if missed:
         return "provisional speed miss" if provisional else "fail"
-    if result.get("tools") != "pass":
+    if tools != "pass":
         return "inconclusive"
     return "provisional pass" if provisional else "pass"

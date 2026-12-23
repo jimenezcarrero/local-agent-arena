@@ -25,23 +25,42 @@ import rules
 
 def valid(**changes):
     row = dict(status="attempted", setup="confirmed", speed_valid=True, pairs=[40, 50, 60],
-               long=100, tools="pass", signature={"draft": "draft-dflash2"})
+               long=100, tools="pass", probes=[True] * 13, signature={"draft": "draft-dflash2"})
     row.update(changes)
     return row
 
 
+FULL = [True] * 13
+
+
 class Decisions(unittest.TestCase):
+    def test_tools_are_judged_against_the_control(self):
+        control = [True] * 8 + [False] * 2 + [True] * 3
+        for probes, expected in (
+            ([False] * 2 + [True] * 11, "pass"),            # same score, different misses
+            ([False] * 3 + [True] * 10, "fail"),            # one single probe fewer
+            (FULL[:12] + [False], "fail"),                  # singles cannot make up for a loop
+            ([True] * 9, "inconclusive"),                   # loops not reached
+            ([False] * 3 + [True] * 5, "fail"),             # stopped, and 8 is out of reach
+            ([], "inconclusive"),
+        ):
+            with self.subTest(probes=probes):
+                self.assertEqual(rules.tool_verdict(probes, control), expected)
+        # Only what the control completed is compared.
+        self.assertEqual(rules.tool_verdict([True] * 4 + [False] * 9, [True] * 4), "pass")
+        self.assertEqual(rules.tool_verdict(FULL, []), "inconclusive")
+
     def test_schedule_reserves_all_rests_and_cleanup(self):
-        self.assertEqual(rules.remaining_schedule(rules.ARMS), 85 * 60)
+        self.assertEqual(rules.remaining_schedule(rules.ARMS), 105 * 60)
         self.assertEqual(rules.CEILING - rules.PRECHECK - rules.remaining_schedule(rules.ARMS), 5 * 60)
-        self.assertEqual(rules.remaining_schedule(rules.ARMS[-1:]), 19 * 60)
+        self.assertEqual(rules.remaining_schedule(rules.ARMS[-1:]), 23 * 60)
 
     def test_per_metric_drift_at_and_beyond_boundary(self):
         self.assertEqual(rules.reference(valid(pairs=[95] * 3, long=95), valid(pairs=[105] * 3, long=105)),
                          (100, 100))
         self.assertIsNone(rules.reference(valid(long=95), valid(long=105.01)))
         self.assertIsNone(rules.reference(valid(), valid(pairs=[57] * 3)))
-        self.assertIsNone(rules.reference(valid(tools="fail"), valid()))
+        self.assertEqual(rules.reference(valid(tools="fail", probes=[False] * 13), valid()), (50, 100))
         self.assertIsNone(rules.reference(valid(), valid(signature={"draft": "none"})))
 
     def test_qwen_choice_excludes_unusable_measurements(self):
@@ -55,19 +74,19 @@ class Decisions(unittest.TestCase):
 
     def test_verdicts_at_boundary_and_outside_bracket(self):
         row = valid(pairs=[62.5] * 3, long=125)
-        self.assertEqual(rules.verdict(row, (50, 100)), "pass")
-        self.assertEqual(rules.verdict(row, (50, 100), provisional=True), "provisional pass")
-        self.assertEqual(rules.verdict(dict(row, long=500), (50, 100), provisional=True), "provisional speed miss")
-        self.assertEqual(rules.verdict(dict(row, tools="fail"), (50, 100), provisional=True), "fail")
-        self.assertEqual(rules.verdict(dict(row, cache_reset=False), (50, 100)), "inconclusive")
-        self.assertEqual(rules.verdict(row, None), "inconclusive")
-        self.assertEqual(rules.verdict({"status": "not measured"}, (50, 100)), "not measured")
+        self.assertEqual(rules.verdict(row, (50, 100), FULL), "pass")
+        self.assertEqual(rules.verdict(row, (50, 100), FULL, provisional=True), "provisional pass")
+        self.assertEqual(rules.verdict(dict(row, long=500), (50, 100), FULL, provisional=True), "provisional speed miss")
+        self.assertEqual(rules.verdict(dict(row, probes=[False] * 13), (50, 100), FULL, provisional=True), "fail")
+        self.assertEqual(rules.verdict(dict(row, cache_reset=False), (50, 100), FULL), "inconclusive")
+        self.assertEqual(rules.verdict(row, None, FULL), "inconclusive")
+        self.assertEqual(rules.verdict({"status": "not measured"}, (50, 100), FULL), "not measured")
 
     def test_censoring_is_not_a_proven_median_miss(self):
         unknown = valid(speed_valid=False, pairs=[30], censored_pairs=[150], long=None, capped_phase="pair")
-        self.assertEqual(rules.verdict(unknown, (50, 100)), "inconclusive")
-        self.assertEqual(rules.verdict(dict(unknown, pairs=[65]), (50, 100)), "fail")
-        self.assertEqual(rules.verdict(dict(unknown, censored_long=126), (50, 100), provisional=True),
+        self.assertEqual(rules.verdict(unknown, (50, 100), FULL), "inconclusive")
+        self.assertEqual(rules.verdict(dict(unknown, pairs=[65]), (50, 100), FULL), "fail")
+        self.assertEqual(rules.verdict(dict(unknown, censored_long=126), (50, 100), FULL, provisional=True),
                          "provisional speed miss")
 
     def test_unit_leaves_independent_cleanup_time(self):
@@ -217,12 +236,12 @@ srv init: context checkpoints enabled, max = 4, min spacing = 256
         expected = [dict(architecture="nemotron_h_moe", layers=1, lazy=0,
                          cpu=8 * placement.MIB, vulkan=64 * placement.MIB)]
         signature = driver.signature(Fake(), arm, 65536, log, expected)
-        self.assertEqual(signature["reasoning"], "low")
+        self.assertEqual(signature["reasoning"], "high")
         self.assertTrue(signature["placement"]["flash_attention"])
         for levels, rejected, expected_mode in (
             ([], [], "thinking-on"),
-            (["high"], [], "unavailable"),
-            (["low", "high"], ["low"], "unavailable"),
+            (["low"], [], "unavailable"),
+            (["low", "high"], ["high"], "unavailable"),
         ):
             props["chat_template_caps"] = dict(reasoning_effort_levels=levels,
                                                reasoning_effort_rejected=rejected)
@@ -317,7 +336,7 @@ class FakeTransport(unittest.TestCase):
             corpus = Path(tmp) / "corpus"
             corpus.write_text("synthetic corpus")
             config = dict(model="qwen", draft="none", tools=True, port=fake.server_port, corpus=str(corpus),
-                          request_cap=2, deadline=time.monotonic()+15, reasoning="low", live_check=True)
+                          request_cap=2, deadline=time.monotonic()+15, reasoning="high", live_check=True)
             with contextlib.redirect_stdout(io.StringIO()):
                 result = client.measure(config)
                 wrong = client.measure(dict(config, reference_ids="different"))
@@ -342,12 +361,29 @@ class FakeTransport(unittest.TestCase):
                                        result, "low", smoke=True)
                 self.assertEqual((result["tools"], result["exact_replies"]), ("pass" if good else "fail", exact))
 
+    def test_tool_stage_continues_after_misses_and_keeps_speed_when_capped(self):
+        with fake_server() as fake, tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "corpus"
+            corpus.write_text("synthetic corpus")
+            config = dict(model="inkling", draft="none", tools=True, port=fake.server_port, corpus=str(corpus),
+                          request_cap=2, deadline=time.monotonic() + 15, reasoning="high")
+            good = dict(role="assistant", content=None, tool_calls=[])
+            for failure, completed, capped in ((client.Invalid("tool ID changed"), 13, None),
+                                               (TimeoutError(), 2, "tools")):
+                with self.subTest(failure=failure), contextlib.redirect_stdout(io.StringIO()), patch.object(
+                    client, "tool_reply", side_effect=[("stop", good)] * 2 + [failure] * 11
+                ):
+                    result = client.measure(config)
+                self.assertTrue(result["speed_valid"])
+                self.assertEqual(result["probes"], [False] * completed)
+                self.assertEqual(result.get("capped_phase"), capped)
+
     def test_full_measurement_uses_disjoint_blocks_and_caches_only_followups(self):
         with fake_server() as fake, tempfile.TemporaryDirectory() as tmp:
             corpus = Path(tmp) / "corpus"
             corpus.write_text("synthetic corpus")
             config = dict(model="swift", draft="none", tools=True, port=fake.server_port, corpus=str(corpus),
-                          request_cap=2,deadline=time.monotonic()+15,reasoning="low")
+                          request_cap=2,deadline=time.monotonic()+15,reasoning="high")
             with contextlib.redirect_stdout(io.StringIO()):
                 result = client.measure(config)
             self.assertTrue(result["speed_valid"])
@@ -364,7 +400,7 @@ class FakeTransport(unittest.TestCase):
                 self.assertEqual(b[i]["prompt"], b[i+1]["prompt"][:4096])
             tool_bodies = [body for path, body in fake.requests if path == "/v1/chat/completions"]
             self.assertEqual(len(tool_bodies), 16)
-            self.assertTrue(all(body["reasoning_effort"] == "low"
+            self.assertTrue(all(body["reasoning_effort"] == "high"
                                 and body["chat_template_kwargs"] == {"enable_thinking": True}
                                 for body in tool_bodies))
             with contextlib.redirect_stdout(io.StringIO()):
@@ -391,7 +427,7 @@ class FakeTransport(unittest.TestCase):
                 unavailable = client.measure(dict(config, reasoning="unavailable"))
             self.assertTrue(unavailable["speed_valid"])
             self.assertEqual(unavailable["tools"], "inconclusive")
-            self.assertEqual(rules.verdict(dict(unavailable, setup="confirmed"), (50, 100),
+            self.assertEqual(rules.verdict(dict(unavailable, setup="confirmed"), (50, 100), FULL,
                                            provisional=True), "inconclusive")
             self.assertFalse(any(path == "/v1/chat/completions" for path, _ in fake.requests))
 
@@ -652,10 +688,24 @@ class Rehearsal(unittest.TestCase):
             self.assertEqual(run.summary()[1], dict(qwen="pass",swift="pass",cascade="provisional pass"))
             self.assertEqual(len([s for s in seen if s[2]]), 1)
 
+    def test_control_tool_misses_do_not_end_the_session(self):
+        misses = [True] * 3 + [False] * 2 + [True] * 8
+        with tempfile.TemporaryDirectory() as root:
+            run = driver.Runner(Path(root), {}, None, time.monotonic() + rules.CEILING)
+
+            def fake_arm(arm, reset, *, fit=False):
+                if arm.name == "swift":
+                    return valid(tools="fail", probes=[False] * 3 + [True] * 10)
+                return valid(tools="fail", probes=misses)
+
+            with patch.object(run, "rest", return_value=True), patch.object(run, "arm", side_effect=fake_arm):
+                run.run()
+            self.assertEqual(run.summary()[1], dict(qwen="pass", swift="fail", cascade="provisional pass"))
+
     def test_failed_control_and_failed_load_do_not_start_extra_arms(self):
         with tempfile.TemporaryDirectory() as root:
             run = driver.Runner(Path(root), {}, None, time.monotonic()+rules.CEILING)
-            with patch.object(run,"arm",return_value=valid(tools="fail")) as start:
+            with patch.object(run,"arm",return_value=valid(speed_valid=False)) as start:
                 run.run()
             self.assertEqual(start.call_count,1)
             self.assertEqual(run.summary()[1]["qwen"],"not measured")

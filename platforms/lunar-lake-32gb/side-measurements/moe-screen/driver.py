@@ -309,8 +309,8 @@ def signature(server, arm, context, log, expected):
     reasoning = "unavailable"
     if levels == []:
         reasoning = "thinking-on"
-    elif isinstance(levels, list) and "low" in levels and "low" not in rejected:
-        reasoning = "low"
+    elif isinstance(levels, list) and "high" in levels and "high" not in rejected:
+        reasoning = "high"
     return {"context": context, "draft": arm.draft, "sampler": client.SAMPLERS[arm.model],
             "build": props["build_info"], "placement": actual,
             "template_sha256": client.identity(props.get("chat_template_tool_use") or props["chat_template"]),
@@ -667,7 +667,7 @@ class Runner:
                     return
                 continue
             prior[arm.name] = self.arm(arm, reset)
-            if arm == rules.ARMS[0] and not (rules.eligible(prior[arm.name]) and prior[arm.name].get("tools") == "pass"):
+            if arm == rules.ARMS[0] and not rules.eligible(prior[arm.name]):
                 return
         baseline, verdicts = self.summary()
         if baseline:
@@ -695,7 +695,8 @@ class Runner:
         selected = rules.draft_choice(plain, mtp)
         groups = dict(qwen=mtp if selected == "draft-mtp" else plain,
                       swift=results.get("swift", {}), cascade=results.get("cascade", {}))
-        return control, {name: rules.verdict(arm or {"status": "not measured"}, control,
+        probes = results.get("inkling-first", {}).get("probes", [])
+        return control, {name: rules.verdict(arm or {"status": "not measured"}, control, probes,
                                             provisional=name == "cascade") for name, arm in groups.items()}
 
 

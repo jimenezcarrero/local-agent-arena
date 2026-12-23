@@ -17,6 +17,7 @@ REPO = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO / "suite/tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "muse15-screen"))
 from probes import EDIT
+from rules import SINGLES
 
 SIZES = (512, 4608, 4608, 4608, 16384)
 COMMON = dict(min_p=0., repeat_penalty=1., presence_penalty=0., frequency_penalty=0.)
@@ -173,8 +174,8 @@ def tool_reply(server, messages, sampler, timeout, reasoning=None):
     body = dict(messages=messages, tools=[EDIT], seed=101, max_tokens=4096, stream=True,
                 stream_options={"include_usage": True}, chat_template_kwargs={"enable_thinking": True},
                 **sampler)
-    if reasoning == "low":
-        body["reasoning_effort"] = "low"
+    if reasoning == "high":
+        body["reasoning_effort"] = "high"
     content, reasoning, calls, finish = [], [], {}, None
     with cap(timeout):
         for event in server.events("/v1/chat/completions", body, timeout, require_done=True):
@@ -214,40 +215,55 @@ def names_receipt(reply, receipt):
     return re.search(rf"(?<![\w-]){re.escape(receipt)}(?![\w-])", reply) is not None
 
 
+def probe_once(server, sampler, timeout, reasoning, index):
+    """Return whether the probe was correct and whether a loop's reply was exact."""
+    args = {"path": f"src/note {index}.py", "old": f'print("old {index}")',
+            "new": f'print("new {index}")\n# C:\\notes\\{index}'}
+    receipt = f"saved-{index * 31}"
+    prompt = "Call edit exactly once with these JSON arguments: " + json.dumps(args)
+    if index >= SINGLES:
+        prompt += " After receiving the result, reply with only its receipt value."
+    messages = [{"role": "user", "content": prompt}]
+    finish, reply = tool_reply(server, messages, sampler, timeout(), reasoning)
+    calls = reply["tool_calls"]
+    if finish != "tool_calls" or len(calls) != 1 or not calls[0]["id"]:
+        return False, False
+    fn = calls[0]["function"]
+    try:
+        if fn["name"] != "edit" or json.loads(fn["arguments"]) != args:
+            return False, False
+    except json.JSONDecodeError:
+        return False, False
+    if index < SINGLES:
+        return True, False
+    messages.extend([reply, dict(role="tool", tool_call_id=calls[0]["id"],
+                                 content=json.dumps({"receipt": receipt}))])
+    finish, reply = tool_reply(server, messages, sampler, timeout(), reasoning)
+    answer = (reply["content"] or "").strip()
+    good = finish == "stop" and not reply["tool_calls"] and names_receipt(answer, receipt)
+    return good, good and answer == receipt
+
+
 def probe_tools(server, sampler, timeout, result, reasoning=None, *, smoke=False):
-    results, exact = [], 0
-    for index in (range(10, 11) if smoke else range(13)):
-        loop = index >= 10
-        args = {"path": f"src/note {index}.py", "old": f'print("old {index}")',
-                "new": f'print("new {index}")\n# C:\\notes\\{index}'}
-        receipt = f"saved-{index * 31}"
-        prompt = "Call edit exactly once with these JSON arguments: " + json.dumps(args)
-        if loop:
-            prompt += " After receiving the result, reply with only its receipt value."
-        messages = [{"role": "user", "content": prompt}]
-        finish, reply = tool_reply(server, messages, sampler, timeout(), reasoning)
-        calls = reply["tool_calls"]
-        good = False
-        if finish == "tool_calls" and len(calls) == 1 and calls[0]["id"]:
-            fn = calls[0]["function"]
-            try:
-                good = fn["name"] == "edit" and json.loads(fn["arguments"]) == args
-            except json.JSONDecodeError:
-                pass
-        if good and loop:
-            messages.extend([reply, dict(role="tool", tool_call_id=calls[0]["id"],
-                                         content=json.dumps({"receipt": receipt}))])
-            finish, reply = tool_reply(server, messages, sampler, timeout(), reasoning)
-            answer = (reply["content"] or "").strip()
-            good = finish == "stop" and not reply["tool_calls"] and names_receipt(answer, receipt)
-            exact += good and answer == receipt
-        results.append(good)
+    """A miss is recorded and the next probe still runs; only a timeout ends the stage."""
+    probes = result["probes"] = []
+    exact = singles = loops = 0
+    for index in (range(SINGLES, SINGLES + 1) if smoke else range(13)):
+        started, reason = time.monotonic(), None
+        try:
+            good, same = probe_once(server, sampler, timeout, reasoning, index)
+        except Invalid as error:
+            good, same, reason = False, False, str(error)
+        probes.append(good)
+        exact += same
+        singles += good and index < SINGLES
+        loops += good and index >= SINGLES
         if not good:
             result["tools"] = "fail"
-        result.update(singles=0 if smoke else sum(results[:10]),
-                      loops=sum(results if smoke else results[10:]), exact_replies=exact, tools_completed=len(results))
-        emit(phase="tools", case=index, verdict="pass" if good else "fail")
-    if all(results):
+        result.update(singles=singles, loops=loops, exact_replies=exact, tools_completed=len(probes))
+        emit(phase="tools", case=index, verdict="pass" if good else "fail",
+             seconds=time.monotonic() - started, **({"reason": reason} if reason else {}))
+    if all(probes):
         result["tools"] = "pass"
 
 
@@ -324,13 +340,10 @@ def measure(config):
             pending = "tool loop"
         if config["tools"]:
             reasoning = config.get("reasoning")
-            if reasoning not in ("low", "thinking-on"):
-                result.update(tools="inconclusive", tool_reason="template does not confirm low effort or no levels")
+            if reasoning not in ("high", "thinking-on"):
+                result.update(tools="inconclusive", tool_reason="template does not confirm high effort or no levels")
             else:
-                try:
-                    probe_tools(server, sampler, timeout, result, reasoning, smoke=smoke)
-                except Invalid as error:
-                    result.update(tools="fail", invalid_reason=str(error))
+                probe_tools(server, sampler, timeout, result, reasoning, smoke=smoke)
     except TimeoutError:
         result["capped_phase"] = pending or ("tools" if result["speed_valid"] else "setup or warm-up")
         if pending and not smoke:
