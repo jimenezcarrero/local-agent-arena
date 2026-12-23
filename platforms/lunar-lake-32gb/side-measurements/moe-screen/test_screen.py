@@ -453,7 +453,7 @@ class Rehearsal(unittest.TestCase):
 
 
 class RecoveryTests(unittest.TestCase):
-    def test_swap_growth_is_recorded_but_recovery_requires_quiet_counters_and_headroom(self):
+    def test_recovery_swap_limits_in_both_directions_and_headroom(self):
         memory = dict(MemAvailable=22 * 1024**2, SwapTotal=1024, SwapFree=1024)
         counters = [100, 200]
         with (
@@ -476,28 +476,33 @@ class RecoveryTests(unittest.TestCase):
 
             sample(1)
             memory["SwapFree"] -= 4
-            counters[1] += 1
-            for at in (9, 17, 25, 33, 38):
-                sample(at)
-            self.assertFalse(health.recovered())
-            sample(39)
-            self.assertTrue(health.recovered())
-            counters[0] += 1
-            sample(40)
-            self.assertFalse(health.recovered())
-            for at in (48, 56, 64):
-                sample(at)
-            memory["MemAvailable"] -= 1
-            sample(70)
-            self.assertFalse(health.recovered())
-            memory["GPUReclaim"] = 1
-            sample(71)
-            self.assertTrue(health.recovered())
+            counters[1] += 1500  # Before the recovery window; log it, but do not count it against recovery.
+            start = 9
+            cases = (
+                (1024, 1024, 22 * 1024**2, True),
+                (1025, 1024, 22 * 1024**2, False),
+                (1024, 1025, 22 * 1024**2, False),
+                (1024, 1024, 22 * 1024**2 - 1, False),
+            )
+            for pages_in, pages_out, headroom, expected in cases:
+                with self.subTest(pages_in=pages_in, pages_out=pages_out, headroom=headroom):
+                    memory["MemAvailable"] = headroom
+                    sample(start)
+                    baseline = health.last_sample_ns, health.swap_pages
+                    counters[0] += pages_in
+                    counters[1] += pages_out
+                    for offset in (8, 16, 24, 29):
+                        sample(start + offset)
+                    self.assertFalse(health.recovered(*baseline))
+                    sample(start + 30)
+                    self.assertEqual(health.recovered(*baseline), expected)
+                    start += 32
             with (path / "health.jsonl").open() as evidence:
                 # The read_text mock only supplies synthetic /proc/vmstat.
-                last = json.loads(list(evidence)[-1])
-            self.assertEqual(last["swap_growth_kib"], 4)
-            self.assertEqual((last["swap_in_pages"], last["swap_out_pages"]), (101, 201))
+                rows = [json.loads(line) for line in evidence]
+            self.assertEqual(rows[-2]["swap_growth_kib"], 4)
+            self.assertEqual(rows[-1]["swap_in_delta_pages"], 1024)
+            self.assertEqual(rows[-1]["swap_out_delta_pages"], 1024)
 
 
 class PowerTests(unittest.TestCase):

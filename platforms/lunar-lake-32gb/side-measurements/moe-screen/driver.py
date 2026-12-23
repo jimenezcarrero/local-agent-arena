@@ -25,6 +25,8 @@ import clocks
 
 PORT = 8081
 PORTS = "sport = :8080 or sport = :8081 or sport = :11435"
+RECOVERY_WINDOW = 30
+RECOVERY_SWAP_PAGES = 1024
 
 
 class HardStop(RuntimeError):
@@ -109,7 +111,6 @@ class Health:
         memory = meminfo()
         self.initial_swap = memory["SwapTotal"] - memory["SwapFree"]
         self.swap_pages = None
-        self.swap_quiet_since = None
         self.last_sample_ns = None
         self.headroom = 0
 
@@ -142,8 +143,7 @@ class Health:
             raise HardStop(reason)
         if self.swap_pages is not None and pages[1] < self.swap_pages[1]:
             raise HardStop("swap-out counter reset")
-        if pages != self.swap_pages:
-            self.swap_pages, self.swap_quiet_since = pages, now
+        self.swap_pages = pages
         self.last_sample_ns = now
         self.headroom = memory["MemAvailable"] + memory.get("GPUReclaim", 0)
         if power.current(self.state)["stage"] != "held":
@@ -158,9 +158,15 @@ class Health:
         if proc and retiring is None and (memory["MemAvailable"] < 2 * 1024**2 or swap):
             raise CandidateMiss("candidate memory or swap floor")
 
-    def recovered(self):
-        return (self.headroom >= 22 * 1024**2
-                and self.last_sample_ns - self.swap_quiet_since >= 30_000_000_000)
+    def recovered(self, start_ns, start_pages):
+        elapsed = self.last_sample_ns - start_ns
+        read, written = (after - before for after, before in zip(self.swap_pages, start_pages, strict=True))
+        recovered = (self.headroom >= 22 * 1024**2 and elapsed >= RECOVERY_WINDOW * 10**9
+                     and 0 <= read <= RECOVERY_SWAP_PAGES and 0 <= written <= RECOVERY_SWAP_PAGES)
+        append(self.root / "health.jsonl", phase=self.arm, event="recovery", ns=self.last_sample_ns,
+               window_ns=elapsed, headroom_kib=self.headroom, swap_in_delta_pages=read,
+               swap_out_delta_pages=written, recovered=recovered)
+        return recovered
 
 
 def server_memory(proc):
@@ -298,8 +304,13 @@ class Runner:
         self.results = {}
         self.reference_ids = None
 
+    def rest_until(self, deadline):
+        while (remaining := deadline - time.monotonic()) > 0:
+            self.health.sample()
+            time.sleep(min(.1, remaining))
+
     def rest(self, arm=None):
-        end = time.monotonic() + rules.REST
+        window_start = time.monotonic() + rules.REST - RECOVERY_WINDOW
         self.health.arm = f"rest-before-{arm.name}" if arm else "rest"
         self.health.sample(force=True)
         free_ports()
@@ -315,18 +326,21 @@ class Runner:
                 with (self.root / f"{arm.name}-reset.json").open("x+") as log:
                     check = subprocess.Popen(command, stdout=log, stderr=subprocess.DEVNULL)
                     try:
-                        self.wait(check, end - 3)
+                        self.wait(check, window_start - 3)
                         log.seek(0)
                         reset = check.returncode == 0 and json.load(log)["residency"] <= .01
                     finally:
-                        stop_owned(check, self.root / "stops.jsonl", end, grace=1, sample=self.health.sample)
+                        stop_owned(check, self.root / "stops.jsonl", window_start, grace=1,
+                                   sample=self.health.sample)
             except (TimeoutError, OSError, ValueError):
                 reset = False
-        while time.monotonic() < end:
-            self.health.sample()
-            time.sleep(.1)
+        self.rest_until(window_start)
         self.health.sample(force=True)
-        if not self.health.recovered():
+        start_ns = self.health.last_sample_ns
+        start_pages = self.health.swap_pages
+        self.rest_until(start_ns / 10**9 + RECOVERY_WINDOW)
+        self.health.sample(force=True)
+        if not self.health.recovered(start_ns, start_pages):
             raise HardStop("memory or swap did not recover between arms")
         return reset
 
