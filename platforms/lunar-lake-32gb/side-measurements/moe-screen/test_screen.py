@@ -411,6 +411,75 @@ class FakeTransport(unittest.TestCase):
 
 
 class Rehearsal(unittest.TestCase):
+    def test_live_check_continues_after_child_exits_during_requests(self):
+        class Health:
+            pid = None
+            headroom = 22 * 1024**2
+            inputs = {}
+
+            def sample(self, force=False, *, retiring=None):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = {"paths": {}, "totals": {"inkling": {"draft-dflash2": []}}}
+            run = driver.Runner(Path(tmp), manifest, Health(), time.monotonic() + 740)
+            popen = subprocess.Popen
+            start_arm = run.arm
+            attempts = []
+
+            def start(argv, **kwargs):
+                if argv == ["placeholder-server"]:
+                    argv = ["sleep", ".3"]
+                elif any(str(arg).endswith("/client.py") for arg in argv):
+                    argv = ["sleep", "60"]
+                return popen(argv, **kwargs)
+
+            def arm(arm, reset, **kwargs):
+                attempts.append((arm.name, reset))
+                if arm == rules.ARMS[0]:
+                    return start_arm(arm, reset, **kwargs)
+                return dict(step="short-follow", client_error="Invalid")
+
+            with (patch.object(run, "arm", side_effect=arm),
+                  patch.object(run, "ready"),
+                  patch.object(run, "reset_table", side_effect=[None, False, None, None, None]),
+                  patch.object(driver, "server_command", return_value=["placeholder-server"]),
+                  patch.object(driver, "free_ports"),
+                  patch.object(driver, "signature", return_value={"reasoning": "low"}),
+                  patch.object(client, "io_counters", return_value={}),
+                  patch.object(subprocess, "Popen", side_effect=start)):
+                run.run_check()
+            first = run.results["inkling-first"]
+            self.assertEqual((first["status"], first["step"]), ("failed", "during requests"))
+            self.assertIn("server exited", first["reason"])
+            self.assertEqual(attempts[1], ("qwen-plain", False))
+            second = run.results["qwen-plain"]
+            self.assertEqual(second["step"], "cache reset")
+            self.assertEqual(second["after_reset"], {"status": "failed", "step": "short-follow"})
+            self.assertEqual(attempts[-1][0], "cascade")
+
+    def test_live_check_exit_and_sample_race_preserve_hard_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            class Dead:
+                def poll(self):
+                    return 1
+
+            class Health:
+                pid = 123
+
+                def sample(self, force=False):
+                    if force:
+                        raise driver.HardStop("kernel OOM")
+
+            run = driver.Runner(Path(tmp), {}, Health(), 900)
+            with self.assertRaisesRegex(driver.HardStop, "kernel OOM"):
+                run.check_request_server(Dead(), live_check=True)
+            with patch.object(Dead, "poll", side_effect=[None, 1]), patch.object(
+                run.health, "sample", side_effect=[KeyError("VmSwap"), driver.HardStop("system swap-in")]
+            ):
+                with self.assertRaisesRegex(driver.HardStop, "system swap-in"):
+                    run.sample_requests(Dead(), live_check=True)
+
     def test_live_check_minimum_start_reserve(self):
         with tempfile.TemporaryDirectory() as tmp:
             health = type("Health", (), {"sample": lambda self, **_: None, "headroom": 22 * 1024**2})()

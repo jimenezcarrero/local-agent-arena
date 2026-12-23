@@ -360,17 +360,29 @@ class Runner:
             raise HardStop("memory or swap did not recover between arms")
         return reset
 
-    def wait(self, process, deadline, server=None):
+    def check_request_server(self, server, *, live_check=False):
+        if server is not None and server.poll() is not None:
+            self.health.pid = None
+            self.health.sample(force=True)
+            error = CandidateMiss if live_check else HardStop
+            raise error("server exited during measurement")
+
+    def sample_requests(self, server, *, force=False, live_check=False):
+        self.check_request_server(server, live_check=live_check)
+        try:
+            self.health.sample(force=True) if force else self.health.sample()
+        except (FileNotFoundError, ProcessLookupError, KeyError):
+            self.check_request_server(server, live_check=live_check)
+            raise
+
+    def wait(self, process, deadline, server=None, *, live_check=False):
         while True:
-            if server is not None and server.poll() is not None:
-                self.health.pid = None
-                self.health.sample(force=True)
-                raise HardStop("server exited during measurement")
+            self.check_request_server(server, live_check=live_check)
             if process.poll() is not None:
                 return
             if time.monotonic() >= deadline:
                 raise TimeoutError("phase deadline")
-            self.health.sample()
+            self.sample_requests(server, live_check=live_check)
             time.sleep(.075)
 
     def ready(self, process, deadline):
@@ -447,10 +459,12 @@ class Runner:
                               reference_ids=self.reference_ids if table and not fit else None)
                 power.persist(folder / "client.json", config)
                 event_path = folder / "client.jsonl"
+                if live_check:
+                    result["step"] = "during requests"
                 with event_path.open("xb") as out, (folder / "client.err").open("xb") as err:
                     worker = subprocess.Popen([sys.executable, "-B", str(HERE / "client.py"),
                                                str(folder / "client.json")], stdout=out, stderr=err)
-                    self.wait(worker, work_end, process)
+                    self.wait(worker, work_end, process, live_check=live_check)
                     if worker.returncode != 0:
                         raise placement.Ambiguous("client process did not produce evidence")
                 records = [json.loads(line) for line in event_path.read_text().splitlines()]
@@ -458,7 +472,7 @@ class Runner:
                 result.update(terminal)
                 if table and not fit and self.reference_ids is None:
                     self.reference_ids = result.get("prompt_ids_sha256")
-                self.health.sample(force=True)
+                self.sample_requests(process, force=True, live_check=live_check)
             except CandidateMiss as error:
                 result.update(reason=str(error), memory_miss="memory" in str(error))
                 if result["setup"] != "confirmed":
@@ -531,9 +545,6 @@ class Runner:
             except TimeoutError:
                 self.results[arm.name]["step"] = "cache reset"
                 continue
-            if reset is False:
-                self.results[arm.name] = dict(status="failed", step="cache reset")
-                continue
             if time.monotonic() >= start_limit:
                 self.results[arm.name]["step"] = "load"
                 continue
@@ -547,6 +558,10 @@ class Runner:
                 result["status"] = "failed"
                 if result.get("residency_incomplete"):
                     result["step"] = "after-last-request residency"
+            if reset is False:
+                if result["status"] != "worked":
+                    result["after_reset"] = {"status": result["status"], "step": result["step"]}
+                result.update(status="failed", step="cache reset")
             self.results[arm.name] = result
 
     def run(self):
