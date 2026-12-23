@@ -193,6 +193,25 @@ Requests 1 and 2 generate 32 tokens instead of 128; every other check in the cli
 
 **What it can decide:** a mistake in our code is fixed and retested offline before asking for the full run. If a setup's live path was never exercised after a fix, that is stated when asking. If a model itself fails to load, breaks a memory limit or fails the tool loop, that is reported and the owner decides whether it stays in the full run. Request times may be used only to check that the arms fit their limits. A clean check does not test the 16K request, 128-token replies, the other tool probes, Swift without a draft or control drift, and it does not prove that the full run fits in 95 minutes. Nothing here counts towards a pass, a speed result or the Qwen4 draft choice.
 
+## Second live check (proposed, not approved)
+
+The first live check stopped while Qwen4 was loading, with its GPU memory being swapped out. Two causes are possible: memory the GPU driver kept after Inkling exited, or our own `--load-mode mmap` for Qwen4 and Swift. This check repeats the first one with the same requests, 15-minute ceiling, shared budget and rules, except:
+
+- **Fresh reboot**, started within 30 minutes of boot.
+- **Load mode:** drop `--load-mode mmap` for Qwen4 and Swift, and keep `--lazy-mode on`. The server's default is `auto`, which resolves to `none` for Inkling on this laptop. The pinned source maps the lazy table in any load mode. The table must still be shown as mapped, and the placement check must accept the new buffer names without widening its 1% limits.
+- **Order:** Qwen4 without a draft, Inkling with DFlash2, Qwen4 with MTP, Swift with MTP, Cascade.
+- **Between setups:** at least 22 GiB of available plus GPU-reclaimable memory, and at most 1,024 pages swapped in and 1,024 out over 30 seconds. If that is not reached within the next setup's time, the check ends.
+- **Memory log:** available, GPU-reclaimable and GPU-active memory, page cache, swap and the server's GPU memory, all recorded separately and at least every second while a server loads.
+- **Interrupted setups** keep their partial result and are reported as started.
+
+| Result | Reading |
+|---|---|
+| First Qwen4 start fails on memory | Not caused by an earlier model. Qwen4 at these settings does not fit this laptop safely, unless the log shows another reason. |
+| First Qwen4 start works, Qwen4 with MTP fails on memory after Inkling | Memory left by an earlier model or MTP's extra memory. Not separated here. The full run would need a different design. |
+| Both work | The new load mode is usable after another model. This does not prove which cause stopped the first check. |
+
+If it works, the full run uses the same load mode and memory log, and needs its own approval.
+
 ## Offline work before the run
 
 The driver, plus tests with a fake server and no model for: every decision above and its boundaries, invalid and slow requests, cache-use checks, token identity between Qwen4 and Swift, placement evidence and expected buffer totals, the table link, the cache reset and its failure, incomplete speed samples, provisional results, reserved time, the outer ceiling, candidate misses versus hard stops, skipped arms and cleanup.
