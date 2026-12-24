@@ -1,6 +1,7 @@
 """The fixed schedule and the decision, both independent of the host."""
 from itertools import product
 import json
+from math import isfinite
 from pathlib import Path
 from statistics import median
 
@@ -99,6 +100,8 @@ def collect(rows):
     results, seen = {}, set()
     for row in rows:
         key = row["session"], row["arena"], row["model"]
+        if row["session"] not in SEEDS or row["arena"] not in TASK or not isfinite(row["task_s"]):
+            raise ValueError("result row outside the fixed grid")
         if key in seen or row["outcome"] not in (PASS, FAIL, VOID, MISSING) or row["model"] not in MODELS:
             raise ValueError("bad or repeated result row")
         if row["outcome"] == PASS and not 0 < row["task_s"] <= TASK[row["arena"]]:

@@ -71,14 +71,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(dict(error=dict(code=500, message="template failed", type="server_error")), 500)
         if fault == "crash":
             os._exit(1)
+        refused = fault == "refuse_in_slot" and turn not in SEEN
         with LOCK:
             params = dict(PARAMS, n_predict=body["max_completion_tokens"] if "max_completion_tokens" in body
                           else body["max_tokens"])
-            if "wrong_seed" in FAULTS:
+            if "wrong_seed" in FAULTS or refused and FAULTS.get("refused_seed"):
                 params["seed"] += 1
             if "stale_slot" not in FAULTS:
                 SLOT.update(id_task=SLOT.get("id_task", 0) + 2, params=params, is_processing=True,
                             n_prompt_tokens=100)
+        if refused:
+            SEEN.add(turn)
+            with LOCK:
+                SLOT["is_processing"] = False
+            return self.reply(dict(error=dict(code=500, message="failed in the slot", type="server_error")), 500)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")

@@ -72,8 +72,12 @@ class SlotProof:
                   if type(params.get(k)) not in (int, float) or not math.isclose(params[k], v, abs_tol=1e-5)]
         return wrong + ([] if params.get("n_predict") == limit else ["n_predict"])
 
-    def after(self, previous, limit):
-        """Wait for a new task ID, then compare it. A stale or unreadable slot proves nothing."""
+    def after(self, previous, limit, *, refused=False):
+        """Wait for a new task ID, then compare it. A stale or unreadable slot proves nothing.
+
+        A refused request may have reached the slot or not. The slot takes its task before
+        any error is sent, so an unchanged ID shows that this one never got there.
+        """
         end = time.monotonic() + PROOF_SECONDS
         reason = "stale slot"
         while (left := end - time.monotonic()) > 0:
@@ -85,6 +89,8 @@ class SlotProof:
                 if task > previous:
                     wrong = self.differences(slot, limit)
                     return dict(ok=not wrong, task=task, wrong=wrong)
+                if refused and task == previous:
+                    return dict(ok=True, task=None, wrong=[])
                 reason = "stale slot"
             time.sleep(.05)
         return dict(ok=False, task=None, wrong=[reason])
@@ -389,8 +395,7 @@ class Handler(BaseHTTPRequestHandler):
                     tx.failure = None
                 if result not in ("complete", "rejected", "client closed", "timeout"):
                     tx.fail(result, side)
-                # A request the server refused before generating has no slot to show.
-                prove = previous is not None and row["status"] in (None, 200)
+                prove = previous is not None
                 state.proving = prove
                 state.active = None
                 upstream.close()
@@ -404,7 +409,8 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with contextlib.suppress(OSError):
                         self.connection.shutdown(socket.SHUT_WR)
-                    proof = self.server.proof.after(previous, limit)
+                    proof = self.server.proof.after(previous, limit,
+                                                    refused=row["status"] not in (None, 200))
                     state.log("slot", number=tx.number, turn=tx.turn, **proof)
                 finally:
                     state.proving = False

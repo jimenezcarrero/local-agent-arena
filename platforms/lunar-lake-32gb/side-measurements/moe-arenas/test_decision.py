@@ -102,7 +102,8 @@ class Decision(unittest.TestCase):
                 d.prior(folder, 2)
             (folder / "session-1.json").write_text(json.dumps([row]))
             self.assertEqual(d.prior(folder, 2)["qwen"][1], [row])
-        for bad in ([row, row], [dict(row, outcome="ok")], [dict(row, task_s=901)]):
+        for bad in ([row, row], [dict(row, outcome="ok")], [dict(row, task_s=901)],
+                    [dict(row, arena=5)], [dict(row, session=4)], [dict(row, outcome=d.FAIL, task_s=float("nan"))]):
             with self.assertRaises(ValueError):
                 d.collect(bad)
 
