@@ -6,7 +6,10 @@ ended at the Qwen4 plain load safety stop; see the [live-check outcome](RESULTS.
 A [second live check](RESULTS.md#second-live-check) then loaded all five setups without swap.
 A [second full run](RESULTS.md#second-full-run) ended after arm 1 because Inkling missed two tool probes.
 The plan below was then changed with the owner's approval, and a
-[third full run](RESULTS.md#third-full-run) measured every model. Qwen4 and Swift are fast enough, but a client bug left their tool result open. Cascade failed on tool calls.
+[third full run](RESULTS.md#third-full-run) measured every model. A client bug
+left Qwen4 and Swift's tool result open. Both passed in the
+[tool-only follow-up](RESULTS.md#tool-only-follow-up), so their no-draft
+configurations pass the combined screen. Cascade failed on tool calls.
 
 **Question:** which of three December 2026 mixture-of-experts models is fast and reliable enough on the 32 GB Core Ultra 5 238V to be worth coding arenas against Inkling 2 Mini, the everyday model?
 
