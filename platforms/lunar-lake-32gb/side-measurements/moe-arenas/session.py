@@ -586,6 +586,10 @@ def worker(root, state, end, epoch, runtime):
             power.persist(root / "summary.json", dict(stopped=stopped, runs=summary(run.results)))
 
 
-if __name__ == "__main__":
-    _, _, folder, state, end, epoch, runtime = sys.argv
+def main(arguments):
+    folder, state, end, epoch, runtime = arguments
     worker(Path(folder), Path(state), float(end), float(epoch), int(runtime))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

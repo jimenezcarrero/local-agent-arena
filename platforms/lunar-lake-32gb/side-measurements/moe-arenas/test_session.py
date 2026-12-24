@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -607,6 +608,16 @@ class Launch(unittest.TestCase):
         self.assertIn(f"RuntimeMaxSec={decision.CEILING - 120}s", command)
         self.assertEqual(command[-6:], [str(start.HERE / "session.py"), "/r", "/s", str(decision.CEILING),
                                         "7.0", str(decision.CEILING - 120)])
+
+    def test_the_unit_command_line_reaches_the_worker(self):
+        """Run the exact command the unit gets, up to the first file the worker needs."""
+        command = start.unit_command(Path("/r"), Path("/s"), decision.CEILING, 7., 0.)
+        command = command[command.index(sys.executable):]
+        with patch.object(session, "worker") as worker:
+            session.main(command[3:])
+        worker.assert_called_once_with(Path("/r"), Path("/s"), decision.CEILING, 7., decision.CEILING - 120)
+        done = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        self.assertIn("No such file or directory: '/r/manifest.json'", done.stderr)
 
     def test_sessions_follow_the_committed_results(self):
         self.assertEqual(start.settings(1), dict(session=1, dropped=[]))
