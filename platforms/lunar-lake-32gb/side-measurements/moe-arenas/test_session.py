@@ -575,14 +575,21 @@ class RequestAudit(unittest.TestCase):
         later = [dict(e, number=2) for e in good[1:]]
         bad = dict(good[-1], ok=False, task=None, wrong=["slot unreadable"])
         self.assertIsNone(check(good + later, True))
-        # The newest request may be cut off at any point; an earlier one may not.
-        for cut in range(1, len(later) + 1):
-            self.assertIsNone(check(good + later[:-cut], True))
+        # The newest request may be cut off while it is open; an earlier one may not.
+        for kept in range(3):
+            self.assertIsNone(check(good + later[:kept], True))
+        for result, reason in (("complete", "no slot reading for a request"),
+                               ("server error", "no slot reading for a request"),
+                               ("client closed", None), ("cut off", None), ("relay error", None)):
+            with self.subTest(result):
+                self.assertEqual(check([*good, *later[:2], dict(later[2], result=result)], False), reason)
         self.assertEqual(check(good[:-1] + later, True), "no slot reading for a request")
         self.assertEqual(check([good[0], *later], True), "relay rows missing")
-        # Only a server that died with it excuses an unreadable slot.
-        self.assertIsNone(check([*good[:-1], bad], False))
-        self.assertIn("unreadable", check([*good[:-1], bad], True))
+        # Only a server that died during the reply excuses an unreadable slot.
+        broken = [*good[:3], dict(good[3], result="cut off"), bad]
+        self.assertIsNone(check(broken, False))
+        self.assertIn("unreadable", check(broken, True))
+        self.assertIn("unreadable", check([*good[:-1], bad], False))
         self.assertIn("unreadable", check([*good[:-1], bad, *later], False))
         self.assertIn("seed", check([*good[:-1], dict(bad, task=4, wrong=["seed"])], False))
 

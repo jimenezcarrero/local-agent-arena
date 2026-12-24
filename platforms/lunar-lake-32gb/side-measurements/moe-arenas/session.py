@@ -134,11 +134,11 @@ def turn_evidence(events, turn, timeout_ns):
 def settings_problem(events, alive):
     """Before a run counts against the model, every request must have used the plan's settings.
 
-    Only the newest request may lack proof, and only if it was still open when the run was
-    cut off or if the server died with it.
+    Only the newest request may lack proof, and only if it was cut off before its reply was
+    complete. A finished reply, even an error, always needs its slot reading.
     """
     started = [e["number"] for e in events if e["event"] == "request_start"]
-    ended = {e["number"] for e in events if e["event"] == "request_end"}
+    ended = {e["number"]: e["result"] for e in events if e["event"] == "request_end"}
     forwarded = {e["number"] for e in events if e["event"] == "forwarded"}
     slots = {e["number"]: e for e in events if e["event"] == "slot"}
     if started != list(range(1, len(started) + 1)):
@@ -147,12 +147,12 @@ def settings_problem(events, alive):
         if e.get("rejection") == "settings":
             return "request settings: " + ", ".join(e["wrong"])
     for n in started:
-        newest = n == len(started)
+        cut_off = n == len(started) and ended.get(n) in (None, "client closed", "cut off", "timeout", "relay error")
         slot = slots.get(n)
         if slot is None:
-            if (n in forwarded or n not in ended) and not newest:
+            if (n in forwarded or n not in ended) and not cut_off:
                 return "no slot reading for a request"
-        elif not slot["ok"] and not (newest and not alive and slot["task"] is None):
+        elif not slot["ok"] and not (cut_off and not alive and slot["task"] is None):
             return "slot settings: " + ", ".join(slot["wrong"])
     return None
 
