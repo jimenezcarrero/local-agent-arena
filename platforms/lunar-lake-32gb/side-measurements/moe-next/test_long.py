@@ -60,7 +60,7 @@ for inherited in [n for n in dir(arenas_test.Rehearsal) if n.startswith("test_")
 
 
 class Plan(unittest.TestCase):
-    def play(self, results=None, budget=long.CEILING, cost=600, faulty=()):
+    def play(self, results=None, budget=long.CEILING, cost=600, faulty=(), late=0):
         """The whole schedule with a clock that only advances when something runs."""
         clock, seen = [0.], []
 
@@ -77,7 +77,7 @@ class Plan(unittest.TestCase):
             return dict(harness=len(seen) in faulty)
 
         def rest(run, arm=None):
-            clock[0] += rules.REST
+            clock[0] += rules.REST + late
 
         with tempfile.TemporaryDirectory() as root, patch.object(time, "monotonic", lambda: clock[0]), \
                 patch.object(long.Long, "arm", arm), patch.object(long.Long, "one", one), \
@@ -115,6 +115,35 @@ class Plan(unittest.TestCase):
             rows = long.summary(run.results)["arenas"]
             self.assertEqual(len(rows), 3 + 6 + 4 * 4 * 3)
             self.assertEqual({r["reason"] for r in rows} - {"all checks passed"}, set() if cost == 60 else {"not measured"})
+
+    def test_a_rest_that_overruns_drops_the_run_instead_of_using_cleanup_time(self):
+        # Time for the check, plus exactly one 131K Arena 4 run or one MTP measurement.
+        failed = {arm.name: dict(status="attempted", setup="failed") for arm in models.ARMS}
+        checked = 4 * 300 + 3 * rules.REST
+        for late, runs in ((0, 1), (1, 0)):
+            _, seen, end = self.play(failed, checked + 3 * late + decision.reserve(4, 1) + rules.CLEANUP, 2700, late=late)
+            self.assertEqual(len([x for x in seen if not isinstance(x, str)]), runs)
+        for late, runs in ((0, 1), (1, 0)):
+            _, seen, _ = self.play(failed, checked + 3 * late + rules.REST + models.ARM + rules.CLEANUP, late=late)
+            self.assertEqual(len([x for x in seen if str(x).startswith("mtp")]), runs)
+
+    def test_harness_faults_in_the_check_and_mtp(self):
+        broken = valid(client_error="KeyError", speed_valid=False)
+        for row, expected in ((valid(), False), (broken, True), (dict(status="attempted", setup="unknown"), True),
+                              (dict(status="attempted", setup="failed"), False), (valid(cache_reset=False), True),
+                              (valid(client_error="ServerFault"), False), (valid(probes=[False]), False),
+                              (dict(status="attempted", setup="unknown", memory_miss=True), False)):
+            self.assertIs(long.harness_fault(row), expected)
+        with self.assertRaisesRegex(session.screen.HardStop, "every model"):
+            self.play({arm.name: broken for arm in models.ARMS})
+        # One good model is enough to go on, even after two related models fail in a row.
+        run, _, _ = self.play({"q3k": broken, "ornith": broken, "swift-ornith": broken})
+        self.assertEqual(run.results["admitted"], dict(models=["swift-inkling"]))
+        # MTP ends after two faults in a row; the later arena runs still happen.
+        _, seen, _ = self.play({"mtp-swift-off": broken, "mtp-swift-on": broken}, cost=60)
+        names = [x if isinstance(x, str) else x[0] for x in seen]
+        self.assertEqual([n for n in names if n.startswith("mtp")], ["mtp-swift-off", "mtp-swift-on"])
+        self.assertTrue(names[-1].startswith("s103-a4-64k"))
 
     def test_two_harness_faults_in_a_row_stop(self):
         with self.assertRaises(session.screen.HardStop):
