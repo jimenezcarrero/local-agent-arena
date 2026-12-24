@@ -18,7 +18,7 @@ rules, client, driver = models.rules, models.client, models.driver
 
 
 def valid(**changes):
-    return dict(dict(status="attempted", setup="confirmed", speed_valid=True, pairs=[40, 50, 60], long=100,
+    return dict(dict(status="attempted", setup="confirmed", speed_valid=True, pairs=[50], long=100,
                      probes=[True] * 13, tabs=["pass"] * 5), **changes)
 
 
@@ -36,6 +36,16 @@ class Tabs(unittest.TestCase):
             self.assertEqual(tabs.judge(case, "tool_calls", call(path=path, old=content,
                                                                  new=content.replace(old, new))), "pass")
 
+    def test_no_case_can_pass_without_tabs(self):
+        for path, content, _, old, new in tabs.CASES:
+            result = content.replace(old, new)
+            if path == "src/ring.c":
+                # Only the return line changes, and it is the same in both functions.
+                self.assertEqual(content.count("return -1;"), 2)
+                self.assertEqual(content.count("\n\t\treturn -1;"), 2)
+            else:
+                self.assertGreater(result.count("\t"), content.count("\t"))
+
     def test_misses_are_named(self):
         case = tabs.CASES[2]
         path, content, _, old, new = case
@@ -49,6 +59,7 @@ class Tabs(unittest.TestCase):
             ("tool_calls", call(path=path, old=old), "malformed arguments"),
             ("tool_calls", call(path=path, old=old, new=new) * 2, "no single edit call"),
             ("stop", [], "no single edit call"),
+            ("tool_calls", [dict(call(path=path, old=old, new=new)[0], id="")], "no single edit call"),
         ):
             with self.subTest(expected=expected):
                 self.assertEqual(tabs.judge(case, finish, calls), expected)
@@ -125,28 +136,67 @@ class Schedule(unittest.TestCase):
             run.run()
         return run, seen
 
-    def test_order_and_draft_follow_the_measured_pairs(self):
-        run, seen = self.run_check({"ornith-mtp": valid(pairs=[45, 45, 45]), "swift-mtp": valid(pairs=[46, 46, 46])})
-        self.assertEqual([x[0] for x in seen], [arm.name for arm in models.ARMS])
-        self.assertEqual({x[0]: x[2] for x in seen}["q3k"], "none")               # 0.92 is not enough
-        self.assertEqual({x[0]: x[2] for x in seen}["swift-ornith"], "draft-mtp")  # exactly 0.90
-        reference, rows = run.summary()
+    def test_order_and_speed_against_inkling(self):
+        run, seen = self.run_check()
+        self.assertEqual(seen, [("q3k", "q3k", "none"), ("swift-inkling", "swift-inkling", "draft-dflash2"),
+                                ("ornith", "ornith", "none"), ("swift-ornith", "swift-ornith", "none")])
+        rows = run.summary()[1]
         self.assertEqual({row["verdict"] for row in rows.values()}, {"works"})
         self.assertAlmostEqual(rows["q3k"]["against_inkling"][0], 50 / 54)
+        for changes in dict(pairs=[]), dict(cache_reset=False), dict(residency_incomplete=True), dict(long=None):
+            self.assertEqual(check.verdict(valid(**changes)), "incomplete")
 
     def test_one_failed_model_does_not_stop_the_rest(self):
-        run, seen = self.run_check({"swift-plain": dict(status="attempted", setup="failed"),
-                                    "ornith-plain": valid(probes=[True] * 12 + [False])})
-        self.assertEqual(len(seen), 7)
+        run, seen = self.run_check({"q3k": dict(status="attempted", setup="failed"),
+                                    "ornith": valid(probes=[True] * 12 + [False])})
+        self.assertEqual(len(seen), 4)
         rows = run.summary()[1]
-        self.assertEqual((rows["swift-plain"]["verdict"], rows["ornith-plain"]["verdict"]),
-                         ("does not run", "tool misses"))
-        self.assertEqual({x[0]: x[2] for x in seen}["q3k"], "none")
+        self.assertEqual((rows["q3k"]["verdict"], rows["ornith"]["verdict"]), ("does not run", "tool misses"))
 
     def test_arms_that_do_not_fit_are_not_started(self):
-        run, seen = self.run_check(budget=rules.CLEANUP + models.ARM + 5)
-        self.assertEqual([x[0] for x in seen], ["swift-plain"])
-        self.assertEqual(run.summary()[1]["q3k"]["verdict"], "not measured")
+        run, seen = self.run_check(budget=rules.CLEANUP + rules.TOOL_RESET + models.ARM + 5)
+        self.assertEqual([x[0] for x in seen], ["q3k"])
+        self.assertEqual(run.summary()[1]["ornith"]["verdict"], "not measured")
+
+    def test_an_arm_that_no_longer_fits_after_the_rest_is_dropped(self):
+        clock = [0.]
+
+        def spend(seconds, value=None):
+            clock[0] += seconds
+            return value
+
+        for rest, started in ((rules.REST, 2), (rules.REST + 6, 1)):
+            clock[0], seen = 0., []
+            with tempfile.TemporaryDirectory() as root, patch.object(check.time, "monotonic", lambda: clock[0]), \
+                    patch.object(check.Check, "prepare_corpus"), \
+                    patch.object(check.Check, "reset_table", lambda *_: spend(rules.TOOL_RESET, True)), \
+                    patch.object(check.Check, "rest", lambda *_: spend(rest, True)), \
+                    patch.object(check.Check, "arm", lambda _, arm, reset: spend(arm.seconds, seen.append(arm.name) or valid())):
+                run = check.Check(Path(root), {}, None, rules.TOOL_RESET + 2 * models.ARM + rules.REST + 5)
+                run.run()
+            self.assertEqual(len(seen), started)
+            self.assertEqual(run.results["swift-inkling"]["status"], "attempted" if started == 2 else "not measured")
+
+    def test_a_safety_stop_keeps_the_started_arm_and_still_stops(self):
+        for reason, expected in ("low memory", "does not run"), ("missing sample", "incomplete"):
+            health = type("Health", (), {"guard": type("Guard", (), {"reason": reason})})()
+
+            def arm(self, chosen, reset):
+                (self.root / chosen.name).mkdir()
+                check.power.persist(self.root / chosen.name / "result.json", valid(load_s=9))
+                raise driver.HardStop(reason)
+
+            with tempfile.TemporaryDirectory() as root, patch.object(check.Check, "arm", arm), \
+                    patch.object(check.Check, "reset_table", return_value=True), \
+                    patch.object(check.Check, "prepare_corpus"):
+                run = check.Check(Path(root), {}, health, time.monotonic() + models.CEILING)
+                with self.assertRaises(driver.HardStop):
+                    run.run()
+            row = run.results["q3k"]
+            self.assertEqual((row["load_s"], row["hard_stop"], row["draft"]), (9, reason, "none"))
+            rows = run.summary()[1]
+            self.assertEqual((rows["q3k"]["verdict"], rows["swift-inkling"]["verdict"]),
+                             (expected, "not measured"))
 
     def test_a_crashed_server_is_the_models_miss(self):
         health = type("Health", (), {"pid": 1, "sample": lambda self, force=False: None})()
@@ -157,7 +207,8 @@ class Schedule(unittest.TestCase):
                 run.wait(subprocess.Popen(["true"]), time.monotonic() + 1, dead)
 
     def test_budget_covers_every_arm_at_its_limit(self):
-        self.assertEqual(models.CEILING, rules.PRECHECK + 7 * 900 + 6 * rules.REST + rules.CLEANUP)
+        self.assertEqual(models.CEILING, rules.PRECHECK + 60 + 120 + 4 * 600 + 3 * rules.REST + rules.CLEANUP)
+        self.assertEqual(models.CEILING, 61 * 60)
         self.assertEqual(rules.CEILING, models.CEILING)
 
 
@@ -176,11 +227,9 @@ class Commands(unittest.TestCase):
     def test_servers_get_the_right_files_draft_and_lookup_table(self):
         paths = {key: f"/m/{key}" for key in models.FILES}
         for arm in models.ARMS:
-            if arm.draft == "chosen":
-                arm = models.rules.Arm(arm.name, arm.model, "draft-mtp", 1)
             command = driver.server_command(dict(binary="/b", paths=paths), arm, 65536, 1)
             self.assertEqual(command[command.index("-m") + 1], f"/m/{arm.model}")
-            self.assertEqual("--lazy-mode" in command, arm.model in ("swift", "q3k"))
+            self.assertEqual("--lazy-mode" in command, arm.model == "q3k")
             self.assertEqual("-md" in command, arm.model == "swift-inkling")
             self.assertEqual(command[command.index("--top-k") + 1], "0" if arm.model == "swift-inkling" else "20")
 

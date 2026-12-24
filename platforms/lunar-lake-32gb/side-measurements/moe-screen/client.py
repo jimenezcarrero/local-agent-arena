@@ -350,7 +350,7 @@ def measure(config):
             with cap(timeout()):
                 emit(phase="after-warmup", residency=table_residency(table, inode))
         proposals = warmup["proposed"] if smoke else 0
-        for seed, pair in enumerate([] if tool_only else blocks[1:4], 101):
+        for seed, pair in enumerate([] if tool_only else blocks[1:1 + config.get("pairs", 3)], 101):
             pending, started = ("short-cold" if smoke else "pair"), time.monotonic()
             cold = collect("short-cold", pair[:4096], seed)
             if smoke:
