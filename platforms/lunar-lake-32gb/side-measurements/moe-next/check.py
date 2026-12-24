@@ -53,7 +53,7 @@ class Check(driver.Runner):
         if pins.git(pins.REPO, "rev-parse", "HEAD:suite") != rules.TOOL_CORPUS_TREE:
             raise driver.HardStop("corpus differs from the earlier screen")
         self.prepare_corpus()
-        self.results = {arm.name: {"status": "not measured"} for arm in models.ARMS}
+        self.results.update({arm.name: {"status": "not measured"} for arm in models.ARMS})
         for index, arm in enumerate(models.ARMS):
             # An arm that no longer fits at its full limit is dropped, never shortened.
             if not self.fits(arm, rules.REST if index else rules.TOOL_RESET):
@@ -78,9 +78,13 @@ class Check(driver.Runner):
             stored = self.root / arm.name / "result.json"
             if stored.is_file():
                 row.update(power.load(stored))
-            row["hard_stop"] = str(error)
-            if self.health.guard.reason in OWN_MEMORY:
-                row["memory_miss"] = True
+            if "speed_valid" in row:
+                # The client had delivered its full result, so this came while stopping the server.
+                row["teardown_stop"] = str(error)
+            else:
+                row["hard_stop"] = str(error)
+                if self.health.guard.reason in OWN_MEMORY:
+                    row["memory_miss"] = True
             raise
 
     def summary(self):

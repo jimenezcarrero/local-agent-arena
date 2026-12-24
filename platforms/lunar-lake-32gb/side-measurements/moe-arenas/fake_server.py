@@ -17,9 +17,9 @@ SAMPLER = dict(temperature="--temp", top_p="--top-p", top_k="--top-k", min_p="--
                repeat_penalty="--repeat-penalty", presence_penalty="--presence-penalty",
                frequency_penalty="--frequency-penalty")
 PARAMS = dict({k: float(ARGS[flag]) for k, flag in SAMPLER.items()}, seed=int(ARGS["--seed"]))
-MARKER = ("Thinking effort level: {}<|end_message|>" if ARGS["--alias"] == "inkling"
+MARKER = ("Thinking effort level: {}<|end_message|>" if "inkling" in ARGS["--alias"]
           else "Reasoning effort is set to {}.")
-LEVEL = {"high": "0.9", "low": "0.2"} if ARGS["--alias"] == "inkling" else {"high": "high", "low": "low"}
+LEVEL = {"high": "0.9", "low": "0.2"} if "inkling" in ARGS["--alias"] else {"high": "high", "low": "low"}
 LOCK = threading.Lock()
 SLOT = dict(id=0, n_ctx=int(ARGS["-c"]), speculative=ARGS["--spec-type"] != "none", is_processing=False)
 SEEN = set()

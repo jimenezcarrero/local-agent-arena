@@ -28,7 +28,7 @@ def probe_tabs(server, config, result):
 
 
 def measure(config):
-    result = client.measure(dict(config, pairs=1))
+    result = client.measure(dict(config, pairs=1 if config["tools"] else 3))
     if len(result.get("probes", [])) != 13 or config["reasoning"] not in ("high", "thinking-on"):
         return result
     try:

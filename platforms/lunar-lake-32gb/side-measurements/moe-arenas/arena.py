@@ -48,6 +48,8 @@ def grade_command(arena):
 class Workspace:
     """One fresh fixture from the suite's own new_run, plus the arena scripts' extra steps."""
 
+    pi_model = "local65k"
+
     def __init__(self, root, arena, label, suite=SUITE):
         self.root, self.arena, self.suite = root, arena, suite
         self.run = root / "data" / f"arena{arena}" / label
@@ -120,7 +122,7 @@ class Workspace:
         return dict(guard=guard.returncode == 0)
 
     def pi_command(self, turn, prompt):
-        return [str(self.root / "bin/pi"), "--provider", "bench", "--model", "local65k", "--thinking", "high",
+        return [str(self.root / "bin/pi"), "--provider", "bench", "--model", self.pi_model, "--thinking", "high",
                 "--session-dir", str(self.sessions), *(["-c"] if turn > 1 else []), "-p", prompt]
 
     def grade(self):

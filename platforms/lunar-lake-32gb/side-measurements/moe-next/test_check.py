@@ -98,7 +98,7 @@ class Stage(unittest.TestCase):
 
     def run_stage(self, reply, probes=13):
         port, seen = self.serve(reply)
-        config = dict(port=port, model="ornith", request_cap=5, deadline=time.monotonic() + 20, reasoning="thinking-on")
+        config = dict(port=port, model="ornith", request_cap=5, deadline=time.monotonic() + 20, reasoning="thinking-on", tools=True)
         with patch.object(client, "measure", return_value=dict(probes=[True] * probes)), patch.object(client, "emit"):
             return probe.measure(config), seen
 
@@ -178,12 +178,14 @@ class Schedule(unittest.TestCase):
             self.assertEqual(run.results["swift-inkling"]["status"], "attempted" if started == 2 else "not measured")
 
     def test_a_safety_stop_keeps_the_started_arm_and_still_stops(self):
-        for reason, expected in ("low memory", "does not run"), ("missing sample", "incomplete"):
+        for reason, finished, expected in (("low memory", False, "does not run"), ("missing sample", False, "incomplete"),
+                                           ("low memory", True, "works"), ("missing sample", True, "works")):
             health = type("Health", (), {"guard": type("Guard", (), {"reason": reason})})()
 
             def arm(self, chosen, reset):
                 (self.root / chosen.name).mkdir()
-                check.power.persist(self.root / chosen.name / "result.json", valid(load_s=9))
+                check.power.persist(self.root / chosen.name / "result.json", valid(load_s=9) if finished else
+                                    dict(status="attempted", setup="confirmed", load_s=9))
                 raise driver.HardStop(reason)
 
             with tempfile.TemporaryDirectory() as root, patch.object(check.Check, "arm", arm), \
@@ -193,7 +195,7 @@ class Schedule(unittest.TestCase):
                 with self.assertRaises(driver.HardStop):
                     run.run()
             row = run.results["q3k"]
-            self.assertEqual((row["load_s"], row["hard_stop"], row["draft"]), (9, reason, "none"))
+            self.assertEqual((row["load_s"], row["teardown_stop" if finished else "hard_stop"], row["draft"]), (9, reason, "none"))
             rows = run.summary()[1]
             self.assertEqual((rows["q3k"]["verdict"], rows["swift-inkling"]["verdict"]),
                              (expected, "not measured"))
