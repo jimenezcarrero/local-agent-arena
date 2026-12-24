@@ -293,22 +293,42 @@ def matching_tool_setup(arm, observed, load_modes):
     return load_modes == ["none"] and hashlib.sha256(encoded).hexdigest() == rules.TOOL_SIGNATURES[arm.name]
 
 
+class SetupMismatch(placement.Contradiction):
+    """The server ran other settings; this is not a placement failure."""
+
+
+def tool_client_result(path):
+    probes = []
+    with path.open("rb") as events:
+        for line in events:
+            if not line.endswith(b"\n"):
+                break
+            row = json.loads(line)
+            phase = row.pop("phase", None)
+            if phase == "result":
+                return row
+            if (phase == "tools" and row.get("case") == len(probes)
+                    and row.get("verdict") in ("pass", "fail")):
+                probes.append(row["verdict"] == "pass")
+    return {"probes": probes}
+
+
 def signature(server, arm, context, log, expected):
     with client.cap(3):
         props, slots = server.json("/props"), server.json("/slots")
     build = re.fullmatch(r"b\d+-([0-9a-f]{7,40})", props.get("build_info", ""))
     if not build or not pins.LLAMA_REVISION.startswith(build[1]):
-        raise placement.Contradiction("server build differs from the pinned revision")
+        raise SetupMismatch("server build differs from the pinned revision")
     if len(slots) != 1:
-        raise placement.Contradiction("wrong slot count")
+        raise SetupMismatch("wrong slot count")
     slot, = slots
     if slot.get("n_ctx") != context or slot.get("speculative") is not (arm.draft != "none"):
-        raise placement.Contradiction("effective slot context or speculation differs")
+        raise SetupMismatch("effective slot context or speculation differs")
     params = props["default_generation_settings"]["params"]
     client.verify_sampling(params, client.SAMPLERS[arm.model])
     method = re.findall(r"adding speculative implementation '([^']+)'", log)
     if list(dict.fromkeys(method)) != ([] if arm.draft == "none" else [arm.draft]):
-        raise placement.Contradiction("llama.cpp initialized another speculation method")
+        raise SetupMismatch("llama.cpp initialized another speculation method")
     if arm.draft != "none" and not re.search(r"- n_max=2,", log):
         raise placement.Ambiguous("draft cap not evidenced")
     actual = placement.check_log(log, expected)
@@ -503,6 +523,7 @@ class Runner:
                 result["status"] = "started"
             self.health.pid = process.pid
             worker = None
+            event_path = folder / "client.jsonl"
             try:
                 with watch_load(folder / "load-memory.jsonl", process) as telemetry:
                     result["load_telemetry"] = telemetry
@@ -538,7 +559,6 @@ class Runner:
                               reasoning=result["signature"]["reasoning"],
                               reference_ids=self.reference_ids if table and not fit else None)
                 power.persist(folder / "client.json", config)
-                event_path = folder / "client.jsonl"
                 if live_check or tool_only:
                     result["step"] = "during requests"
                 with event_path.open("xb") as out, (folder / "client.err").open("xb") as err:
@@ -546,10 +566,15 @@ class Runner:
                                                str(folder / "client.json")], stdout=out, stderr=err)
                     self.wait(worker, work_end, process, live_check=live_check)
                     if worker.returncode != 0:
-                        raise placement.Ambiguous("client process did not produce evidence")
-                records = [json.loads(line) for line in event_path.read_text().splitlines()]
-                terminal, = [r for r in records if r.pop("phase", None) == "result"]
-                result.update(terminal)
+                        if not tool_only:
+                            raise placement.Ambiguous("client process did not produce evidence")
+                        result["client_error"] = "client process exited"
+                if tool_only:
+                    result.update(tool_client_result(event_path))
+                else:
+                    records = [json.loads(line) for line in event_path.read_text().splitlines()]
+                    terminal, = [r for r in records if r.pop("phase", None) == "result"]
+                    result.update(terminal)
                 if table and not fit and self.reference_ids is None:
                     self.reference_ids = result.get("prompt_ids_sha256")
                 self.sample_requests(process, force=True, live_check=live_check)
@@ -564,7 +589,8 @@ class Runner:
                 elif live_check and result["memory_miss"]:
                     result["step"] = "memory"
             except placement.Contradiction as error:
-                result.update(setup="failed", reason=str(error))
+                status = "unknown" if tool_only and isinstance(error, SetupMismatch) else "failed"
+                result.update(setup=status, reason=str(error))
             except (placement.Ambiguous, client.Invalid, KeyError) as error:
                 result.update(setup="unknown", reason=str(error))
             except TimeoutError:
@@ -572,6 +598,10 @@ class Runner:
             except Exception as error:
                 if live_check or tool_only:
                     result["hard_stop"] = str(error)
+                if tool_only and isinstance(error, HardStop) and self.health.guard.reason in (
+                    "server swap limit", "continued server swap growth", "low memory"
+                ):
+                    result["memory_miss"] = True
                 append(self.root / "hard-stops.jsonl", phase=arm.name, ns=time.monotonic_ns(), reason=str(error))
                 raise
             finally:
@@ -590,9 +620,14 @@ class Runner:
                                        grace=1, sample=stop_sample)
                     finally:
                         try:
-                            stop_owned(process, folder / "stops.jsonl", end, sample=stop_sample)
+                            if tool_only and "probes" not in result and event_path.is_file():
+                                result.update(tool_client_result(event_path))
+                                power.persist(folder / "result.json", result)
                         finally:
-                            self.health.pid = None
+                            try:
+                                stop_owned(process, folder / "stops.jsonl", end, sample=stop_sample)
+                            finally:
+                                self.health.pid = None
                 result["elapsed"] = time.monotonic() - start
                 power.persist(folder / "result.json", result)
                 free_ports()
@@ -619,23 +654,13 @@ class Runner:
             return
         self.health.arm = "reset-before-qwen-plain"
         reset = self.reset_table(plain, start + rules.TOOL_RESET)
-        self.run_tool_arm(plain, reset, start + rules.TOOL_ARM)
+        self.results[plain.name] = self.arm(plain, reset, tool_end=start + rules.TOOL_ARM)
         if time.monotonic() + rules.REST + rules.TOOL_ARM > self.cutoff:
             return
         reset = self.rest(swift)
         start = time.monotonic()
         if start + rules.TOOL_ARM <= self.cutoff:
-            self.run_tool_arm(swift, reset, start + rules.TOOL_ARM)
-
-    def run_tool_arm(self, arm, reset, end):
-        try:
-            self.results[arm.name] = self.arm(arm, reset, tool_end=end)
-        except HardStop:
-            if self.health.guard.reason in ("server swap limit", "continued server swap growth", "low memory"):
-                result = self.results[arm.name]
-                if result["status"] != "not measured":
-                    result["memory_miss"] = True
-            raise
+            self.results[swift.name] = self.arm(swift, reset, tool_end=start + rules.TOOL_ARM)
 
     def recover_check(self, deadline, *, first):
         samples = deque()

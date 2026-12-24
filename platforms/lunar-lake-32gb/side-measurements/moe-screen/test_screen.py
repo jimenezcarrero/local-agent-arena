@@ -588,6 +588,68 @@ class FakeTransport(unittest.TestCase):
 
 
 class Rehearsal(unittest.TestCase):
+    def test_tool_only_arm_verdict_with_interruption_teardown_or_setup_change(self):
+        arm = rules.ARMS[1]
+        for scenario, expected in (("interrupt", "fail"), ("teardown", "pass"), ("setup", "inconclusive")):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                guard = driver.Guard()
+                health = type("Health", (), {
+                    "inputs": {"unused": []}, "pid": None, "guard": guard,
+                    "sample": lambda self, *args, **kwargs: None,
+                })()
+                manifest = {"paths": {"table": "unused"}, "totals": {"qwen": {"none": [{}]}}}
+                run = driver.Runner(root, manifest, health, time.monotonic() + 480)
+                popen, stop = subprocess.Popen, driver.stop_owned
+                load_signature = driver.signature
+
+                def start(argv, **kwargs):
+                    out = kwargs["stdout"]
+                    if argv == ["placeholder-server"]:
+                        out.write(b"load_tensors: loading model tensors, (load_mode = none)\n")
+                    elif scenario == "interrupt":
+                        out.write(b'{"phase":"tools","case":0,"verdict":"pass"}\n'
+                                  b'{"phase":"tools","case":1,"verdict":"fail"}\n{"phase":')
+                    else:
+                        out.write(json.dumps({"phase": "result", "probes": [True] * 13}).encode() + b"\n")
+                    out.flush()
+                    return popen(["sleep", "60" if argv == ["placeholder-server"] else "0"], **kwargs)
+
+                def signature(server, arm, context, log, expected):
+                    if scenario == "setup":
+                        with patch.object(server, "json", side_effect=[{"build_info": "b1-fffffff"}, []]):
+                            return load_signature(server, arm, context, log, expected)
+                    return {"reasoning": "high"}
+
+                def wait(worker, *args, **kwargs):
+                    worker.wait(timeout=2)
+                    if scenario == "interrupt":
+                        raise TimeoutError("interrupted client")
+
+                def stop_owned(process, record, limit, **kwargs):
+                    stop(process, record, limit, **kwargs)
+                    if scenario == "teardown" and process.pid == run.health.pid:
+                        raise driver.HardStop(guard.stop("low memory"))
+
+                with (patch.object(subprocess, "Popen", side_effect=start),
+                      patch.object(driver, "stop_owned", side_effect=stop_owned),
+                      patch.object(run, "ready"), patch.object(run, "wait", side_effect=wait),
+                      patch.object(driver, "server_command", return_value=["placeholder-server"]),
+                      patch.object(driver, "signature", side_effect=signature),
+                      patch.object(driver, "matching_tool_setup", return_value=True),
+                      patch.object(driver, "table_mapped", return_value=True),
+                      patch.object(pins, "verify_links"), patch.object(client, "io_counters", return_value={}),
+                      patch.object(driver, "free_ports")):
+                    if scenario == "teardown":
+                        with self.assertRaisesRegex(driver.HardStop, "low memory"):
+                            run.arm(arm, True, tool_end=run.cutoff)
+                        result = run.results[arm.name]
+                    else:
+                        result = run.arm(arm, True, tool_end=run.cutoff)
+                self.assertEqual(rules.tool_only_verdict(result, cleanup_verified=True), expected)
+                if scenario == "interrupt":
+                    self.assertEqual(power.load(root / arm.name / "result.json")["probes"], [True, False])
+
     def test_tool_only_schedule_and_reset_reserves(self):
         with tempfile.TemporaryDirectory() as tmp:
             now = 100
