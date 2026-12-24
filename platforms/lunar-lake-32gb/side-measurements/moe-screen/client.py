@@ -198,8 +198,8 @@ def field(row, key, kind):
     return value
 
 
-def tool_reply(server, messages, sampler, timeout, reasoning=None):
-    body = dict(messages=messages, tools=[EDIT], seed=101, max_tokens=4096, stream=True,
+def tool_reply(server, messages, sampler, timeout, reasoning=None, *, seed=101):
+    body = dict(messages=messages, tools=[EDIT], seed=seed, max_tokens=4096, stream=True,
                 stream_options={"include_usage": True}, chat_template_kwargs={"enable_thinking": True},
                 **sampler)
     if reasoning == "high":
