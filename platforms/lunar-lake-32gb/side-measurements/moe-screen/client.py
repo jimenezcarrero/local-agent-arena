@@ -315,6 +315,7 @@ def measure(config):
     table, inode = config.get("table"), config.get("table_identity")
     pid = config.get("pid")
     smoke = config.get("live_check", False)
+    tool_only = config.get("tool_only", False)
 
     def collect(label, ids, seed, follow=False):
         before = io_counters(pid) if pid else {}
@@ -341,15 +342,15 @@ def measure(config):
         if config.get("fit"):
             result["fit"] = collect("fit", blocks[0], 101)
             return result
-        pending = "warmup" if smoke else ""
+        pending = "warmup" if smoke or tool_only else ""
         warmup = collect("warmup", blocks[0], 100)
         if table:
-            if smoke:
+            if smoke or tool_only:
                 pending = "after-warmup residency"
             with cap(timeout()):
                 emit(phase="after-warmup", residency=table_residency(table, inode))
         proposals = warmup["proposed"] if smoke else 0
-        for seed, pair in enumerate(blocks[1:4], 101):
+        for seed, pair in enumerate([] if tool_only else blocks[1:4], 101):
             pending, started = ("short-cold" if smoke else "pair"), time.monotonic()
             cold = collect("short-cold", pair[:4096], seed)
             if smoke:
@@ -357,7 +358,7 @@ def measure(config):
             follow = collect("short-follow", pair, seed, True)
             proposals += cold["proposed"] + follow["proposed"]
             result["pairs"].append(cold["seconds"] + follow["seconds"])
-        if not smoke:
+        if not smoke and not tool_only:
             pending, started = "long", time.monotonic()
             long = collect("long-cold", blocks[4], 104)
             result["long"] = long["seconds"]
@@ -365,7 +366,9 @@ def measure(config):
         pending = "draft counts" if smoke else ""
         if draft != "none" and not proposals:
             raise Invalid("no draft proposals in measured requests")
-        result["speed_valid"] = not smoke
+        result["speed_valid"] = not (smoke or tool_only)
+        if tool_only:
+            pending = "tools"
         if smoke:
             result["requests_valid"] = True
             pending = "tool loop"
@@ -377,7 +380,7 @@ def measure(config):
                 probe_tools(server, sampler, timeout, result, reasoning, smoke=smoke)
     except TimeoutError:
         result["capped_phase"] = pending or ("tools" if result["speed_valid"] else "setup or warm-up")
-        if pending and not smoke:
+        if pending and not (smoke or tool_only):
             elapsed = time.monotonic() - started
             result.update({"censored_pairs": [elapsed]} if pending == "pair" else {"censored_long": elapsed})
     except (OSError, ValueError, KeyError, TypeError) as error:

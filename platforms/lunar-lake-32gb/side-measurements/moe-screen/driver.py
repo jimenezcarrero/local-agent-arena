@@ -2,6 +2,7 @@
 from dataclasses import replace
 from collections import deque
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -287,6 +288,11 @@ def table_mapped(pid, table, identity):
     return False
 
 
+def matching_tool_setup(arm, observed, load_modes):
+    encoded = json.dumps(observed, sort_keys=True, separators=(",", ":")).encode()
+    return load_modes == ["none"] and hashlib.sha256(encoded).hexdigest() == rules.TOOL_SIGNATURES[arm.name]
+
+
 def signature(server, arm, context, log, expected):
     with client.cap(3):
         props, slots = server.json("/props"), server.json("/slots")
@@ -468,17 +474,18 @@ class Runner:
             time.sleep(.1)
         raise CandidateMiss("load deadline")
 
-    def arm(self, arm, reset=None, *, fit=False, check_end=None):
+    def arm(self, arm, reset=None, *, fit=False, check_end=None, tool_end=None):
         folder = self.root / arm.name
         folder.mkdir()
         self.health.arm = arm.name
         start = time.monotonic()
         live_check = check_end is not None
-        end = min(check_end if live_check else start + arm.seconds, self.cutoff)
+        tool_only = tool_end is not None
+        end = min(check_end if live_check else tool_end if tool_only else start + arm.seconds, self.cutoff)
         work_end = end - rules.REAP - 3
         context = 131072 if fit else 65536
         result = dict(status="attempted", setup="unknown")
-        if live_check:
+        if live_check or tool_only:
             result["step"] = "load"
         if reset is not None:
             result["cache_reset"] = reset
@@ -491,7 +498,7 @@ class Runner:
                if not k.startswith(("LLAMA_ARG_", "GGML_", "HF_", "LD_", "VK_"))}
         with (folder / "server.log").open("xb") as log:
             process = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=env)
-            if live_check:
+            if live_check or tool_only:
                 self.results[arm.name] = result
                 result["status"] = "started"
             self.health.pid = process.pid
@@ -502,7 +509,7 @@ class Runner:
                     self.health.sample(force=True)
                     self.ready(process, min(start + rules.LOAD, work_end))
                 self.health.sample(force=True)
-                if live_check:
+                if live_check or tool_only:
                     result["step"] = "placement/settings"
                 result["load_s"] = time.monotonic() - start
                 result["load_io"] = client.io_counters(process.pid)
@@ -516,20 +523,23 @@ class Runner:
                     if not table_mapped(process.pid, table, self.health.inputs[table]):
                         raise placement.Ambiguous("pinned n-gram shard not mapped")
                 result["setup"] = "confirmed"
+                if tool_only:
+                    result["setup_match"] = matching_tool_setup(arm, result["signature"], placement.load_modes(text))
                 if table:
                     result["table_mapped"] = True
                 request_cap = (max(0, work_end - time.monotonic()) if live_check else
+                               rules.TOOL_REQUEST_CAP if tool_only else
                                240 if arm == rules.ARMS[0] else
                                max(150, 1.5 * self.results["inkling-first"]["long"]))
                 config = dict(model=arm.model, draft=arm.draft, tools=arm.tools, fit=fit, pid=process.pid,
-                              live_check=live_check,
+                              live_check=live_check, tool_only=tool_only,
                               port=self.port, deadline=work_end - 2, request_cap=request_cap,
                               corpus=str(self.corpus), table=table, table_identity=self.health.inputs.get(table),
                               reasoning=result["signature"]["reasoning"],
                               reference_ids=self.reference_ids if table and not fit else None)
                 power.persist(folder / "client.json", config)
                 event_path = folder / "client.jsonl"
-                if live_check:
+                if live_check or tool_only:
                     result["step"] = "during requests"
                 with event_path.open("xb") as out, (folder / "client.err").open("xb") as err:
                     worker = subprocess.Popen([sys.executable, "-B", str(HERE / "client.py"),
@@ -560,7 +570,7 @@ class Runner:
             except TimeoutError:
                 result["capped_phase"] = "arm work deadline"
             except Exception as error:
-                if live_check:
+                if live_check or tool_only:
                     result["hard_stop"] = str(error)
                 append(self.root / "hard-stops.jsonl", phase=arm.name, ns=time.monotonic_ns(), reason=str(error))
                 raise
@@ -594,6 +604,38 @@ class Runner:
         files = [pins.REPO / path for path in source_paths
                  if "/fixtures/" not in path and Path(path).suffix in (".sh", ".py", ".md")]
         self.corpus.write_text("\n".join(path.read_text() for path in files))
+
+    def run_tools(self):
+        plain, swift = (replace(arm, seconds=rules.TOOL_ARM, draft="none") for arm in (rules.ARMS[1], rules.ARMS[3]))
+        self.results = {arm.name: {"status": "not measured"} for arm in (plain, swift)}
+        if time.monotonic() + 2 * rules.TOOL_ARM + rules.REST > self.cutoff:
+            return
+        # Pin the suite tree that supplied the third run's warm-up corpus.
+        if pins.git(pins.REPO, "rev-parse", "HEAD:suite") != rules.TOOL_CORPUS_TREE:
+            raise HardStop("tool-only warm-up corpus differs from the third run")
+        self.prepare_corpus()
+        start = time.monotonic()
+        if start + 2 * rules.TOOL_ARM + rules.REST > self.cutoff:
+            return
+        self.health.arm = "reset-before-qwen-plain"
+        reset = self.reset_table(plain, start + rules.TOOL_RESET)
+        self.run_tool_arm(plain, reset, start + rules.TOOL_ARM)
+        if time.monotonic() + rules.REST + rules.TOOL_ARM > self.cutoff:
+            return
+        reset = self.rest(swift)
+        start = time.monotonic()
+        if start + rules.TOOL_ARM <= self.cutoff:
+            self.run_tool_arm(swift, reset, start + rules.TOOL_ARM)
+
+    def run_tool_arm(self, arm, reset, end):
+        try:
+            self.results[arm.name] = self.arm(arm, reset, tool_end=end)
+        except HardStop:
+            if self.health.guard.reason in ("server swap limit", "continued server swap growth", "low memory"):
+                result = self.results[arm.name]
+                if result["status"] != "not measured":
+                    result["memory_miss"] = True
+            raise
 
     def recover_check(self, deadline, *, first):
         samples = deque()
@@ -727,7 +769,7 @@ def check_unit_limits(runtime, unit_name):
     return limits
 
 
-def worker(root, state, end, epoch, runtime, *, live_check=False):
+def worker(root, state, end, epoch, runtime, *, live_check=False, tool_only=False):
     # An expiring unit only stops the current arm and begins cleanup.
     def terminate(*_):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -748,14 +790,19 @@ def worker(root, state, end, epoch, runtime, *, live_check=False):
         failure = None
         try:
             health.sample(force=True)
-            run.run_check() if live_check else run.run()
+            if tool_only:
+                run.run_tools()
+            elif live_check:
+                run.run_check()
+            else:
+                run.run()
         except Exception as error:
             failure = error
             append(root / "hard-stops.jsonl", event="worker-stop", ns=time.monotonic_ns(), reason=str(error))
             raise
         finally:
             summary = dict(arms=run.results, stopped=failure is not None)
-            if not live_check:
+            if not (live_check or tool_only):
                 baseline, verdicts = run.summary()
                 summary.update(inkling_reference=baseline, verdicts=verdicts)
             power.persist(root / "summary.json", summary)
@@ -764,6 +811,6 @@ def worker(root, state, end, epoch, runtime, *, live_check=False):
 if __name__ == "__main__":
     if sys.argv[1] == "worker":
         worker(Path(sys.argv[2]), Path(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5]), int(sys.argv[6]),
-               live_check="--live-check" in sys.argv[7:])
+               live_check="--live-check" in sys.argv[7:], tool_only="--tool-only" in sys.argv[7:])
     elif sys.argv[1] == "residency":
         print(json.dumps({"residency": placement.table_residency(sys.argv[2], json.loads(sys.argv[3]), evict=True)}))

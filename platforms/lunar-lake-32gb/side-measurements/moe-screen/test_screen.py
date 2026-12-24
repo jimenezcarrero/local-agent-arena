@@ -34,6 +34,24 @@ FULL = [True] * 13
 
 
 class Decisions(unittest.TestCase):
+    def test_tool_only_evidence_precedence(self):
+        complete = dict(status="attempted", setup="confirmed", setup_match=True, cache_reset=True,
+                        probes=[True] * 13)
+        for overrides, cleanup, expected in (
+            ({}, True, "pass"),
+            ({}, False, "inconclusive"),
+            ({"status": "not measured"}, True, "not measured"),
+            ({"setup": "failed", "cache_reset": False}, False, "fail"),
+            ({"memory_miss": True, "setup_match": False}, False, "fail"),
+            ({"setup_match": False, "probes": [False]}, True, "inconclusive"),
+            ({"cache_reset": False, "probes": [False]}, True, "inconclusive"),
+            ({"probes": [False], "capped_phase": "tools"}, False, "fail"),
+            ({"probes": [True], "client_error": "ServerFault"}, True, "inconclusive"),
+        ):
+            with self.subTest(overrides=overrides, cleanup=cleanup):
+                self.assertEqual(rules.tool_only_verdict(dict(complete, **overrides),
+                                                         cleanup_verified=cleanup), expected)
+
     def test_tools_are_judged_against_the_control(self):
         control = [True] * 8 + [False] * 2 + [True] * 3
         for probes, expected in (
@@ -99,6 +117,23 @@ class Decisions(unittest.TestCase):
 
 
 class PlacementTests(unittest.TestCase):
+    def test_tool_only_signature_matches_pinned_values_and_detects_drift(self):
+        observed = {
+            "context": 65536, "draft": "none", "sampler": client.SAMPLERS["qwen"],
+            "build": "b1-5e6424e", "reasoning": "high",
+            "template_sha256": "44d35d6906cb6928b52c743a63201a4564c3dc4243416283da6cb22355247b21",
+            "placement": {
+                "models": [{"layers": ["Vulkan0"] * 42, "weight_bytes": {
+                    "cpu": 1017120849.9199982, "lazy": 21760487424.0, "vulkan": 14022994821.12}}],
+                "cache": [["Vulkan0", "KV", "1280.00"], ["Vulkan0", "RS", "63.09"], ["Vulkan0", "KV", "320.00"]],
+                "flash_attention": True,
+            },
+        }
+        for arm in (rules.ARMS[1], rules.ARMS[3]):
+            self.assertTrue(driver.matching_tool_setup(arm, observed, ["none"]))
+            self.assertFalse(driver.matching_tool_setup(arm, dict(observed, context=131072), ["none"]))
+            self.assertFalse(driver.matching_tool_setup(arm, observed, ["mmap"]))
+
     def test_auto_load_records_resolved_mode_and_keeps_lazy_setting(self):
         manifest = {"binary": "placeholder", "paths": {"qwen": "model", "swift": "model"}}
         for arm in (rules.ARMS[1], rules.ARMS[3]):
@@ -341,6 +376,45 @@ def fake_server():
 
 
 class FakeTransport(unittest.TestCase):
+    def test_tool_only_stage_preserves_miss_on_timeout_and_reports_server_fault(self):
+        with fake_server() as fake, tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "corpus"
+            corpus.write_text("synthetic corpus")
+            config = dict(model="qwen", draft="none", tools=True, port=fake.server_port, corpus=str(corpus),
+                          request_cap=179, deadline=time.monotonic()+250, reasoning="high", tool_only=True)
+
+            def timeout_after_miss(server, sampler, timeout, reasoning, index):
+                self.assertEqual(timeout(), 179)
+                if index == 0:
+                    return False, False
+                raise client.Capped("timeout")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                with patch.object(client, "probe_once", side_effect=timeout_after_miss):
+                    capped = client.measure(config)
+                fake.raw = [b'data: {"error": {"code": 500}}\n\n']
+                failed = client.measure(config)
+            self.assertEqual(capped["probes"], [False])
+            self.assertEqual(capped["capped_phase"], "tools")
+            self.assertEqual(failed["probes"], [])
+            self.assertEqual(failed["client_error"], "ServerFault")
+
+    def test_tool_only_warmup_and_all_probes_without_speed_requests(self):
+        with fake_server() as fake, tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "corpus"
+            corpus.write_text("synthetic corpus")
+            config = dict(model="qwen", draft="none", tools=True, port=fake.server_port, corpus=str(corpus),
+                          request_cap=179, deadline=time.monotonic()+15, reasoning="high", tool_only=True)
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = client.measure(config)
+            self.assertFalse(result["speed_valid"])
+            self.assertEqual(result["probes"], [True] * 13)
+            completion, = [body for path, body in fake.requests if path == "/completion"]
+            self.assertEqual((len(completion["prompt"]), completion["n_predict"], completion["seed"]),
+                             (512, 128, 100))
+            self.assertFalse(completion["cache_prompt"])
+            self.assertEqual(sum(path == "/v1/chat/completions" for path, _ in fake.requests), 16)
+
     def test_live_check_requests_one_short_pair_and_one_tool_loop(self):
         with fake_server() as fake, tempfile.TemporaryDirectory() as tmp:
             corpus = Path(tmp) / "corpus"
@@ -514,6 +588,42 @@ class FakeTransport(unittest.TestCase):
 
 
 class Rehearsal(unittest.TestCase):
+    def test_tool_only_schedule_and_reset_reserves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = 100
+            health = type("Health", (), {})()
+            run = driver.Runner(Path(tmp), {}, health, now + 1080)
+            calls = []
+
+            def reset(arm, end):
+                nonlocal now
+                calls.append(("reset", arm.name, end - now))
+                now += 60
+                return False
+
+            def arm(arm, reset, *, tool_end):
+                calls.append((arm.name, arm.draft, reset, tool_end - now))
+                return dict(setup="failed")
+
+            def rest(arm):
+                nonlocal now
+                calls.append(("rest", arm.name))
+                now += 120
+                return True
+
+            with (patch.object(time, "monotonic", side_effect=lambda: now),
+                  patch.object(pins, "git", return_value=rules.TOOL_CORPUS_TREE),
+                  patch.object(run, "prepare_corpus"),
+                  patch.object(run, "reset_table", side_effect=reset),
+                  patch.object(run, "arm", side_effect=arm),
+                  patch.object(run, "rest", side_effect=rest)):
+                run.run_tools()
+                run.cutoff = now + 1079
+                run.run_tools()
+            self.assertEqual(calls, [("reset", "qwen-plain", 60), ("qwen-plain", "none", False, 420),
+                                     ("rest", "swift"), ("swift", "none", True, 480)])
+            self.assertEqual(run.results["qwen-plain"]["status"], "not measured")
+
     def test_live_check_continues_after_child_exits_during_requests(self):
         class Health:
             pid = None
