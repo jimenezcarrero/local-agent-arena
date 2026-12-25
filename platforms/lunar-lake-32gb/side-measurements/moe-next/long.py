@@ -24,10 +24,10 @@ session.MARKER.update({"q3k": QWEN_MARKER, "swift-inkling": INKLING_MARKER, "orn
 DRAFT = {model: "draft-dflash2" if "inkling" in model else "none" for model in models.ARCH}
 
 
-def admitted(results):
+def admitted(results, arms=models.ARMS):
     """The new models that go on: the earlier screen's limits, plus the tab edits."""
     chosen = []
-    for arm in models.ARMS:
+    for arm in arms:
         result = results[arm.name]
         measured = check.speed(result)
         if (check.verdict(result) == "works" and result["tabs"].count("pass") >= TAB_MINIMUM
@@ -83,6 +83,9 @@ class Long(session.Session, check.Check):
         self.mtp()
         self.arena_runs(last)
 
+    def setup(self, row):
+        return rules.Arm(name(row), row[1], DRAFT[row[1]], 0)
+
     def arena_runs(self, rows):
         """A run that does not fit at its full limit is left out; a shorter one after it may still fit."""
         faults = 0
@@ -92,7 +95,7 @@ class Long(session.Session, check.Check):
             needed = decision.reserve(arena, 1)
             if time.monotonic() + needed > self.cutoff:
                 continue
-            arm = rules.Arm(name(row), model, DRAFT[model], 0)
+            arm = self.setup(row)
             reset = self.rest(arm)
             if time.monotonic() + needed - decision.REST > self.cutoff:
                 continue
