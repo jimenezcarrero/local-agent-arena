@@ -157,7 +157,7 @@ def charts():
              notes=LEGEND +
              "Times are medians. Arena 1-2 failures count as 15 minutes; arena 3-4 medians include failed runs.\n"
              "Not a strict ranking: models, windows, settings and days differ. The two Swift rows with six runs combine two sets.\n"
-             "At 32K, all four HIGH EFFORT failures ran out of room to reply. Muse ran under a stricter setup, and its marathon's first turn\n"
+             "At 32K, all four failed HIGH EFFORT runs ended with one-token replies. Muse ran under a stricter setup, and its marathon's first turn\n"
              "used the suite's reference files. No run here had a server restart.",
              tiles=[("63 of 63", "Arena 4 runs passed with a 65K or\n131K window, across six models.\nAt 32K, 16 of 24 passed."),
                     ("24 of 24", "65K arena runs passed by each Swift\nfile. Four medians added up: Q3_K\n15m 03s, IQ3_XXS 15m 09s."),
