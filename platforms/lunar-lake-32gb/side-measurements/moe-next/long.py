@@ -83,6 +83,9 @@ class Long(session.Session, check.Check):
         self.mtp()
         self.arena_runs(last)
 
+    def setup(self, row):
+        return rules.Arm(name(row), row[1], DRAFT[row[1]], 0)
+
     def arena_runs(self, rows):
         """A run that does not fit at its full limit is left out; a shorter one after it may still fit."""
         faults = 0
@@ -92,7 +95,7 @@ class Long(session.Session, check.Check):
             needed = decision.reserve(arena, 1)
             if time.monotonic() + needed > self.cutoff:
                 continue
-            arm = rules.Arm(name(row), model, DRAFT[model], 0)
+            arm = self.setup(row)
             reset = self.rest(arm)
             if time.monotonic() + needed - decision.REST > self.cutoff:
                 continue
