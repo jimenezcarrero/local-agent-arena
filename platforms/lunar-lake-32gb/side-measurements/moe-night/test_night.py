@@ -39,13 +39,17 @@ for inherited in [n for n in dir(test_long.Rehearsal) if n.startswith("test_") a
 
 
 class Fill(unittest.TestCase):
-    def run_fill(self, answer, per_line=30):
+    def run_fill(self, answer, per_line=30, extra=400):
         seen = []
 
-        def tokens(_, path, body, timeout):
-            return dict(tokens=[0] * (per_line * len(body["content"].splitlines())))
+        def server(_, path, body, timeout):
+            if path == "/apply-template":
+                self.assertEqual((body["reasoning_effort"], len(body["tools"])), ("high", 1))
+                return dict(prompt="\n".join(m.get("content") or "" for m in body["messages"]) + "\nEND")
+            text = body["content"]
+            return dict(tokens=[0] * (per_line * text.count("record ") + (extra if text.endswith("END") else 0)))
 
-        def reply(server, messages, sampler, timeout, reasoning, *, seed):
+        def reply(_, messages, sampler, timeout, reasoning, *, seed):
             seen.append((len(messages), seed, sampler["top_k"]))
             number = messages[-1]["content"].split("close record ")[1][:5]
             line = next(x for x in messages[0]["content"].splitlines() if x.startswith(f"record {number}"))
@@ -53,35 +57,50 @@ class Fill(unittest.TestCase):
 
         config = dict(port=1, model="q3k", request_cap=5, deadline=time.monotonic() + 20, reasoning="high")
         client = client_night.client
-        with patch.object(client.Server, "json", tokens), patch.object(client, "tool_reply", reply), \
+        with patch.object(client.Server, "json", server), patch.object(client, "tool_reply", reply), \
                 patch.object(client, "emit"):
             return client_night.fill(config), seen
 
     @staticmethod
-    def edit(line, **changes):
+    def edit(line, call_id="x", **changes):
         args = dict(dict(path="records.txt", old=line, new=line.replace("open", "closed")), **changes)
-        call = dict(id="x", type="function", function=dict(name="edit", arguments=json.dumps(args)))
+        call = dict(id=call_id, type="function", function=dict(name="edit", arguments=json.dumps(args)))
         return "tool_calls", dict(role="assistant", content=None, tool_calls=[call])
+
+    def outcomes(self, *args, **settings):
+        result, seen = self.run_fill(*args, **settings)
+        return [x["outcome"] for x in result["fill"]], [x[0] for x in seen], result
 
     def test_a_growing_conversation_near_the_window(self):
         result, seen = self.run_fill(lambda _, line: self.edit(line))
         self.assertEqual([x["outcome"] for x in result["fill"]], ["pass"] * 4)
         self.assertEqual(seen, [(1, 301, 20), (4, 302, 20), (7, 303, 20), (10, 304, 20)])
-        self.assertTrue(113_000 < result["record_tokens"] <= 113_500)
+        self.assertTrue(113_000 < result["record_tokens"] <= 113_500 < result["fill"][0]["prompt_tokens"])
 
-    def test_a_miss_goes_on_and_a_fault_ends_it(self):
-        result, _ = self.run_fill(lambda n, line: self.edit(line, **({"old": "x"} if n == 2 else {})))
-        self.assertEqual([x["outcome"] for x in result["fill"]], ["pass", "wrong arguments", "pass", "pass"])
+    def test_a_wrong_or_broken_answer_is_not_carried_forward(self):
+        for bad in (dict(old="x"), dict(call_id="")):
+            for turn, lengths in ((1, [1, 1, 4, 7]), (2, [1, 4, 4, 7])):
+                found, sizes, _ = self.outcomes(lambda n, line: self.edit(line, **(bad if n == turn else {})))
+                self.assertEqual((found.count("pass"), found[turn - 1] != "pass", sizes), (3, True, lengths))
+
+        def invalid(n, line):
+            if n == 1:
+                raise client_night.client.Invalid("tool stream missing finish")
+            return self.edit(line)
+        self.assertEqual(self.outcomes(invalid)[1], [1, 1, 4, 7])
+
+    def test_sizes_outside_the_plan_and_time_limits_end_it(self):
+        good = lambda _, line: self.edit(line)
+        self.assertEqual(self.outcomes(good, per_line=5)[2]["fill_ended"], "records do not have the planned size")
+        found, _, result = self.outcomes(good, extra=14_000)
+        self.assertEqual((found, result["fill_ended"]), ([], "prompt and reply do not fit the window as planned"))
 
         def stops(n, line):
             if n == 3:
                 raise TimeoutError
-            return ("stop", dict(role="assistant", content="hi", tool_calls=[])) if n == 1 else self.edit(line)
-        result, _ = self.run_fill(stops)
-        self.assertEqual([x["outcome"] for x in result["fill"]], ["no single edit call", "pass"])
-        self.assertEqual(result["fill_ended"], "time limit")
-        self.assertNotIn("fill_ended", self.run_fill(lambda _, line: self.edit(line))[0])
-        self.assertEqual(self.run_fill(lambda _, line: self.edit(line), per_line=5)[0]["fill_ended"], "not enough records")
+            return self.edit(line)
+        found, _, result = self.outcomes(stops)
+        self.assertEqual((found, result["fill_ended"]), (["pass"] * 2, "time limit"))
 
 
 class Plan(unittest.TestCase):
@@ -128,6 +147,9 @@ class Plan(unittest.TestCase):
     def test_ornith_goes_on_only_if_it_did_well(self):
         summary, seen, _ = self.play(60, {"ornith-cool": dict(tabs=["pass"] * 3 + ["wrong result"] * 2)})
         self.assertEqual((len(seen), summary["ornith"]["admitted"]), (52, False))
+        for row, count in ((dict(tabs=["pass"] * 4 + ["wrong result"]), 64),
+                           (dict(tabs=["pass"] * 4 + ["wrong result"], pairs=[67.6]), 52)):
+            self.assertEqual(len(self.play(60, {"ornith-cool": row})[1]), count)
 
     def test_two_muse_faults_end_only_the_muse_part(self):
         broken = dict(setup="unknown", speed_valid=False)
