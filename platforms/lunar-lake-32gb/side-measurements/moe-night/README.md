@@ -1,6 +1,6 @@
 # Night run: a nearly full window, 32K, both Swift files on one night, MTP and Muse
 
-**Status: planned, not run.** One approved run of at most **10 hours**, unattended after the start ([`night.py`](night.py)). It uses the harness, limits and stops of the [previous run](../moe-next/README.md).
+**Status: run on 2026-12-25, see the [results](RESULTS.md).** One approved run of at most **10 hours**, unattended after the start ([`night.py`](night.py)). It uses the harness, limits and stops of the [previous run](../moe-next/README.md).
 
 | Order | Part | Runs | Question |
 |---:|---|---:|---|
