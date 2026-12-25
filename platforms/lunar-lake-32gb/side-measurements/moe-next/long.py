@@ -24,10 +24,10 @@ session.MARKER.update({"q3k": QWEN_MARKER, "swift-inkling": INKLING_MARKER, "orn
 DRAFT = {model: "draft-dflash2" if "inkling" in model else "none" for model in models.ARCH}
 
 
-def admitted(results):
+def admitted(results, arms=models.ARMS):
     """The new models that go on: the earlier screen's limits, plus the tab edits."""
     chosen = []
-    for arm in models.ARMS:
+    for arm in arms:
         result = results[arm.name]
         measured = check.speed(result)
         if (check.verdict(result) == "works" and result["tabs"].count("pass") >= TAB_MINIMUM
