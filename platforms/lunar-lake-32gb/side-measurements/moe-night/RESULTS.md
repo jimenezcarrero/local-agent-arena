@@ -30,19 +30,19 @@ By the [rule fixed before the run](README.md#how-part-5-is-read-fixed-before-the
 
 The earlier sets, on other days with seeds 101–103, do not decide: IQ3_XXS 15m 35s and Q3_K 12m 41s, both 12/12.
 
-### Why MTP lost, and why that may not be the end of it
+### Where MTP gained and lost time
 
-This part was not planned. It explains the times but does not change the verdict.
+This part was not planned and does not change the verdict.
 
 | All 12 runs together | Writing | Reading | Drafts accepted |
 |---|---:|---:|---:|
 | IQ3_XXS | 19.3 tok/s | 132 tok/s | |
 | IQ3_XXS with MTP | 26.3 tok/s | 129 tok/s | 21,414 of 25,940 (83%) |
 
-- **MTP wrote about 36% faster in agent work.** The [short test](../moe-next/RESULTS.md#mtp-off-and-on) showed only 4% for Swift, with 44% of drafts accepted.
+- **MTP wrote about 36% faster**, pooled over these 12 runs. The [short test](../moe-next/RESULTS.md#mtp-off-and-on) showed only 4% for Swift, with 44% of drafts accepted.
 - **Arenas 1 to 3 were faster with MTP:** their medians add up to 5m 41s, against 7m 57s.
-- **Arena 4 cost it the comparison.** Its two slow runs each compacted once, and plain IQ3_XXS and Q3_K never did here. Pi compacts above 49,152 tokens with this window. The two runs compacted at 49,156 and 49,280 tokens. The longest plain and Q3_K conversations stopped at 48,359 and 48,651, so the margin was small.
-- **Not tested:** MTP with a 131,072-token window, where a conversation of this size should not compact.
+- **Arena 4 decided the total.** MTP's two slow runs there each compacted once, and plain IQ3_XXS and Q3_K never did here. Pi compacts above 49,152 tokens with this window. The two runs compacted at 49,156 and 49,280 tokens. The longest plain and Q3_K conversations stopped at 48,359 and 48,651, so the margin was small. How much of the lost time comes from compaction was not isolated: those runs also wrote more.
+- **Not tested:** MTP with a 131,072-token window, where a conversation of this size stays below the compaction limit. These runs do not predict which setup would be faster there.
 
 ## Nearly full window, 131,072 tokens
 
@@ -53,7 +53,7 @@ This part was not planned. It explains the times but does not change the verdict
 | Swift IQ3_XXS | pass | pass | pass | pass | 114,299 | 13m 06s | 8 to 9 s | 6.36 GiB |
 | Swift Q3_K | pass | pass | pass | pass | 114,333 | 13m 10s | 9 to 10 s | 5.44 GiB |
 
-**Reading a full window from nothing takes about 13 minutes.** Once it is read, follow-ups are quick. This tests exact recall and memory, not coding with a full window.
+**The first answer, at 113,732 prompt tokens with nothing cached, took about 13 minutes**, including measuring the prompt and writing the reply. The next three took 8 to 10 seconds. This tests exact recall and memory, not coding with a full window.
 
 ## Arena 4 at other windows
 
@@ -88,14 +88,14 @@ The check gave 13/13 tool probes and 4/5 tab edits, with 24.8 s for the request 
 ## Muse speed: no valid result
 
 - **What happened:** the client allows a follow-up to reuse at most 4,096 tokens. Both Muse files reused 4,097, so the client rejected the pair. After two such faults in a row the part ended, as planned. The uncensored and Magnitude files were **not measured**.
-- **What the server log shows**, as a single unverified pair for each file:
+- **What the server log shows**, as a single unverified pair for each file. The last column is not the client's wall time that other pages report:
 
-| File | Reading 4K | Writing, two replies | Pair |
+| File | Reading 4K | Writing, two replies | Sum of server prompt and writing times |
 |---|---:|---:|---:|
 | UD-Q4_K_XL | 171 tok/s | 5.4 and 5.1 tok/s | 76.9 s |
 | Standard IQ3_S_RCO | 128 tok/s | 4.2 and 4.3 tok/s | 97.3 s |
 
-This is close to the [earlier screen](../muse15-screen/RESULT.md), where the smaller file was also slower. The prediction about the two new files stays open.
+The [earlier screen](../muse15-screen/RESULT.md) also measured the smaller file as slower. The prediction about the two new files stays open.
 
 ## Run record
 
