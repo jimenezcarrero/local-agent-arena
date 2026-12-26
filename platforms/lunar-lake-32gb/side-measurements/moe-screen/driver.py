@@ -28,6 +28,7 @@ import idle_hold
 import clocks
 
 PORT = 8081
+CLIENT = HERE / "client.py"
 PORTS = "sport = :8080 or sport = :8081 or sport = :11435"
 RECOVERY_WINDOW = 30
 RECOVERY_SWAP_PAGES = 1024
@@ -264,7 +265,7 @@ def server_command(manifest, arm, context, port):
                "--spec-type", arm.draft]
     command += [x for key, value in sampling.items() for x in
                 ("--" + ("temp" if key == "temperature" else key.replace("_", "-")), str(value))]
-    if arm.model in ("qwen", "swift"):
+    if arm.model in pins.TABLED:
         command += ["--lazy-mode", "on"]
     if arm.draft != "none":
         command += ["--spec-draft-n-max", "2", "--spec-draft-ngl", "all", "-ctkd", "f16", "-ctvd", "f16"]
@@ -409,7 +410,7 @@ class Runner:
     def reset_table(self, arm, window_start, *, live_check=False):
         free_ports()
         reset = None
-        if arm and arm.model in ("qwen", "swift"):
+        if arm and arm.model in pins.TABLED:
             paths = self.manifest["paths"]
             pins.verify_links(paths)
             table = paths["table"]
@@ -494,6 +495,9 @@ class Runner:
             time.sleep(.1)
         raise CandidateMiss("load deadline")
 
+    def request_cap(self, arm):
+        return 240 if arm == rules.ARMS[0] else max(150, 1.5 * self.results["inkling-first"]["long"])
+
     def arm(self, arm, reset=None, *, fit=False, check_end=None, tool_end=None):
         folder = self.root / arm.name
         folder.mkdir()
@@ -513,7 +517,7 @@ class Runner:
         power.persist(folder / "argv.json", args)
         free_ports()
         pin_paths = self.manifest["paths"]
-        table = pin_paths["table"] if arm.model in ("qwen", "swift") else None
+        table = pin_paths["table"] if arm.model in pins.TABLED else None
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("LLAMA_ARG_", "GGML_", "HF_", "LD_", "VK_"))}
         with (folder / "server.log").open("xb") as log:
@@ -550,8 +554,7 @@ class Runner:
                     result["table_mapped"] = True
                 request_cap = (max(0, work_end - time.monotonic()) if live_check else
                                rules.TOOL_REQUEST_CAP if tool_only else
-                               240 if arm == rules.ARMS[0] else
-                               max(150, 1.5 * self.results["inkling-first"]["long"]))
+                               self.request_cap(arm))
                 config = dict(model=arm.model, draft=arm.draft, tools=arm.tools, fit=fit, pid=process.pid,
                               live_check=live_check, tool_only=tool_only,
                               port=self.port, deadline=work_end - 2, request_cap=request_cap,
@@ -562,7 +565,7 @@ class Runner:
                 if live_check or tool_only:
                     result["step"] = "during requests"
                 with event_path.open("xb") as out, (folder / "client.err").open("xb") as err:
-                    worker = subprocess.Popen([sys.executable, "-B", str(HERE / "client.py"),
+                    worker = subprocess.Popen([sys.executable, "-B", str(CLIENT),
                                                str(folder / "client.json")], stdout=out, stderr=err)
                     self.wait(worker, work_end, process, live_check=live_check)
                     if worker.returncode != 0:

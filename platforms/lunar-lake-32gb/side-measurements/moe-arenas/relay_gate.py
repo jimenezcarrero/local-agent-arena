@@ -474,8 +474,10 @@ if __name__ == "__main__":
     parser.add_argument("--control-fd", type=int, required=True)
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--upstream-port", type=int, default=8081)
+    parser.add_argument("--model", default=MODEL)
     parser.add_argument("--expected", type=json.loads, required=True)
     args = parser.parse_args()
+    MODEL = args.model
     serve(Relay(args.port, args.upstream_port, lambda row: print(json.dumps(row), flush=True),
                 args.expected),
           socket.socket(fileno=args.control_fd))

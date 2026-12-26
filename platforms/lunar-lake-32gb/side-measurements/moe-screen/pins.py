@@ -23,6 +23,8 @@ FILES = {
     "inkling-draft": ("Inkling-2-Mini-DFlash2-Q4_K_M.gguf",
                       "f98480a6cbfedb7e10edf4821e380b5764ab53951858ea685c69533f782df21a"),
 }
+# Models whose second shard is the shared lookup table.
+TABLED = ("qwen", "swift")
 ARCH = {"inkling": "inkling2_loop", "qwen": "qwen4exp", "swift": "qwen4exp", "cascade": "nemotron_h_moe"}
 
 
@@ -50,7 +52,7 @@ def shard(model):
 
 
 def verify_links(paths):
-    for key in ("qwen", "swift"):
+    for key in TABLED:
         alias = shard(Path(paths[key]))
         if not alias.is_symlink() or alias.resolve(strict=True) != Path(paths["table"]).resolve(strict=True):
             raise RuntimeError("Qwen shard alias differs from the pinned table")
@@ -78,7 +80,7 @@ def model_paths(home):
 def expected_totals(source, paths):
     all_totals = {}
     for model, arch in ARCH.items():
-        table = Path(paths["table"]) if model in ("qwen", "swift") else None
+        table = Path(paths["table"]) if model in TABLED else None
         plain = model_totals(source, Path(paths[model]), table=table)
         if plain["architecture"] != arch:
             raise RuntimeError("GGUF architecture differs from plan")

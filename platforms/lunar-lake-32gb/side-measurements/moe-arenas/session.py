@@ -169,6 +169,8 @@ def exited(process):
 
 
 class Session(screen.Runner):
+    context, pi_model = CONTEXT, "local65k"
+
     def __init__(self, root, manifest, health, cutoff, number, *, dropped=(), port=screen.PORT,
                  relay_port=RELAY_PORT, cgroup=None):
         super().__init__(root, manifest, health, cutoff, port=port)
@@ -255,12 +257,14 @@ class Session(screen.Runner):
         if len(placement.load_modes(text)) != len(expected):
             raise Unproven("resolved load mode not evidenced")
         try:
-            found = screen.signature(self.server, arm, CONTEXT, text, expected)
+            found = screen.signature(self.server, arm, self.context, text, expected)
         except (placement.Ambiguous, placement.Contradiction, client.Invalid) as error:
             raise Unproven(str(error)) from error
-        if found["reasoning"] != "high":
+        marker = MARKER[arm.model]
+        # A template without levels has no marker and can only have thinking on.
+        if found["reasoning"] != ("high" if marker else "thinking-on"):
             raise Unproven("template does not list high effort")
-        if arm.model != "inkling":
+        if arm.model in pins.TABLED:
             table = self.manifest["paths"]["table"]
             if not screen.table_mapped(process.pid, table, self.health.inputs[table]):
                 raise Unproven("pinned n-gram shard not mapped")
@@ -269,8 +273,7 @@ class Session(screen.Runner):
                 messages=[dict(role="user", content="ping")], reasoning_effort=effort))["prompt"]
                 for effort in ("high", "low")}
             params = self.server.json("/props")["default_generation_settings"]["params"]
-        marker = MARKER[arm.model]
-        if marker not in rendered["high"] or marker in rendered["low"]:
+        if marker and (marker not in rendered["high"] or marker in rendered["low"]):
             raise Unproven("high effort does not reach the prompt")
         if params.get("seed") != seed:
             raise Unproven("server seed differs")
@@ -386,7 +389,7 @@ class Session(screen.Runner):
     @contextmanager
     def relay(self, folder, seed, arm):
         control = marathon.Control()
-        expected = dict(n_ctx=CONTEXT, speculative=arm.draft != "none", seed=seed,
+        expected = dict(n_ctx=self.context, speculative=arm.draft != "none", seed=seed,
                         sampler=client.SAMPLERS[arm.model])
         events = folder / "relay.jsonl"
         with control.socket, events.open("xb") as out, (folder / "relay.err").open("xb") as err:
@@ -395,7 +398,7 @@ class Session(screen.Runner):
                 process = subprocess.Popen(
                     [sys.executable, "-Bu", str(HERE / "relay_gate.py"), "--control-fd", str(fd),
                      "--port", str(self.relay_port), "--upstream-port", str(self.port),
-                     "--expected", json.dumps(expected)], pass_fds=[fd], stdout=out, stderr=err)
+                     "--model", self.pi_model, "--expected", json.dumps(expected)], pass_fds=[fd], stdout=out, stderr=err)
             try:
                 control.command({"status": True}, timeout=3)
                 yield control, events
@@ -429,6 +432,7 @@ class Session(screen.Runner):
             if reset is False:
                 raise Unproven("page cache of the n-gram table was not reset")
             space = tasks.Workspace(self.root, arena, arm.name)
+            space.pi_model = self.pi_model
             with checks.use():
                 screen.free_ports()
                 with (folder / "new-run.log").open("xb") as log:
@@ -436,7 +440,7 @@ class Session(screen.Runner):
                                    stderr=subprocess.STDOUT):
                         raise RuntimeError("the suite's new_run failed")
                 space.finish()
-            command = [*screen.server_command(self.manifest, arm, CONTEXT, self.port), "--seed", str(seed)]
+            command = [*screen.server_command(self.manifest, arm, self.context, self.port), "--seed", str(seed)]
             power.persist(folder / "argv.json", command)
             env = {k: v for k, v in os.environ.items()
                    if not k.startswith(("LLAMA_ARG_", "LLAMA_SERVER_", "GGML_", "HF_", "LD_", "VK_"))}
