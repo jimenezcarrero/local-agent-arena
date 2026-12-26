@@ -65,9 +65,12 @@ def header_totals(source, paths):
     return totals
 
 
+TOTALS = HERE / "weight-totals.json"
+
+
 def expected_totals(source, paths):
     totals = header_totals(source, paths)
-    if totals != json.loads((HERE / "weight-totals.json").read_text()):
+    if totals != json.loads(TOTALS.read_text()):
         raise RuntimeError("actual GGUF headers differ from the reviewed weight totals")
     return totals
 
