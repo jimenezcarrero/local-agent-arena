@@ -72,21 +72,18 @@ def judge(found):
     return "owner decides" if found["lost"] else "keep"
 
 
-def swift_goes_on(rows):
-    """Without a sign of a gain in three rounds, 0.85 over eight is out of reach often enough to stop."""
-    found = compare(rows, "q3k-pi", "q3k", range(1, FIRST + 1))
-    return bool(found and found["ratio"] <= PROMISING)
-
-
-def original_goes_on(rows):
-    """The original Qwen4 with the adapter earns rounds 4 to 8 if it stays close to plain Swift and loses nothing."""
-    found = compare(rows, "qwen-pi", "q3k", range(1, FIRST + 1))
-    return bool(found and not found["lost"] and found["ratio"] <= CLOSE)
+def after_first(rows):
+    """For each comparison: "goes on", "stops", or "incomplete" if a run it needs is missing or void."""
+    first = range(1, FIRST + 1)
+    swift, original = compare(rows, "q3k-pi", "q3k", first), compare(rows, "qwen-pi", "q3k", first)
+    say = lambda found, good: "incomplete" if found is None else "goes on" if good(found) else "stops"
+    return dict(swift=say(swift, lambda found: found["ratio"] <= PROMISING),
+                original=say(original, lambda found: found["ratio"] <= CLOSE and not found["lost"]))
 
 
 def continuing(rows):
     """The setups of rounds 4 to 8. Plain Swift is the reference of both comparisons."""
-    swift, original = swift_goes_on(rows), original_goes_on(rows)
+    swift, original = (state == "goes on" for state in after_first(rows).values())
     return (["q3k"] if swift or original else []) + ["q3k-pi"] * swift + ["qwen", "qwen-pi"] * original
 
 
@@ -109,26 +106,44 @@ def line(title, rows):
     return f"| {title} | {passed}/{len(rows)} | " + " | ".join(map(clock, medians)) + f" | {clock(sum(medians))} |"
 
 
+HEADER = "| Setup | Passed | Arena 1 | Arena 2 | Arena 3 | Arena 4 | Sum of medians |\n|---|---:|---:|---:|---:|---:|---:|"
+TITLES = {"q3k": "Swift Q3_K", "qwen": "Original Qwen4 IQ3_XXS"}
+
+
+def show(rows, names, rounds):
+    """Every line of one table covers the same rounds."""
+    print(f"\nRounds {rounds[0]} to {rounds[-1]}\n\n{HEADER}")
+    seeds = {seed(number) for number in rounds}
+    for name in names:
+        title = f"{TITLES[name.removesuffix('-pi')]}, {'with' if name.endswith('-pi') else 'without'} the Pi adapter"
+        print(line(title, [row for row in rows if row["model"] == name and row["seed"] in seeds])
+              if complete(rows, [name], rounds) else line(title, []))
+
+
+def tell(rows, new, old, rounds):
+    found = compare(rows, new, old, rounds)
+    print(f"{new} against {old}: {judge(found) + ', ' if len(rounds) == len(ROUNDS) else ''}{found or 'incomplete'}")
+
+
 def main():
-    rows = committed()
-    print("| Setup | Passed | Arena 1 | Arena 2 | Arena 3 | Arena 4 | Sum of medians |\n|---|---:|---:|---:|---:|---:|---:|")
-    for name, title in (("q3k", "Swift Q3_K"), ("qwen", "Original Qwen4 IQ3_XXS")):
-        print(line(f"{title}, earlier tests", earlier(name)))
-        for end, label in (("", "without the adapter"), ("-pi", "with the Pi adapter")):
-            print(line(f"{title}, {label}", [row for row in rows if row["model"] == name + end]))
+    rows, first = committed(), range(1, FIRST + 1)
+    print(f"Earlier tests\n\n{HEADER}")
+    for name, title in TITLES.items():
+        print(line(title, earlier(name)))
     if not rows:
         return
-    first, names = range(1, FIRST + 1), continuing(rows)
-    print("\nRounds 1 to 3, descriptive. Swift, adapter against none:", compare(rows, "q3k-pi", "q3k", first))
-    print("Original, adapter against none:", compare(rows, "qwen-pi", "qwen", first))
-    print("Original with the adapter against plain Swift:", compare(rows, "qwen-pi", "q3k", first))
-    print("Rounds 4 to 8:", ", ".join(names) or "none, the benefit is not demonstrated")
-    if "q3k-pi" in names:
-        print("\nSwift, adapter against none:", judge(gain := compare(rows, "q3k-pi", "q3k", ROUNDS)), gain)
-    if "qwen-pi" in names:
-        print("Original, adapter against none:", judge(gain := compare(rows, "qwen-pi", "qwen", ROUNDS)), gain)
-        best = better_swift(rows)
-        print(f"Original with the adapter against {best}:", judge(gain := compare(rows, "qwen-pi", best, ROUNDS)), gain)
+    show(rows, ("q3k", "q3k-pi", "qwen", "qwen-pi"), first)
+    print()
+    for new, old in (("q3k-pi", "q3k"), ("qwen-pi", "qwen"), ("qwen-pi", "q3k")):
+        tell(rows, new, old, first)
+    print("After round 3:", after_first(rows))
+    names = continuing(rows)
+    if any(row["seed"] > seed(FIRST) for row in rows):
+        show(rows, names, ROUNDS)
+        print()
+        for new, old in (("q3k-pi", "q3k"), ("qwen-pi", "qwen"), ("qwen-pi", better_swift(rows))):
+            if new in names:
+                tell(rows, new, old, ROUNDS)
 
 
 if __name__ == "__main__":
