@@ -26,7 +26,9 @@ Run on 2026-12-28. All 24 runs passed, so the setups differ only in time.
 1. **The adapter meets the rule for more rounds:** the ratio is at most 0.95 and no run was lost. By the plan of the Pi test, no gain at all would pass such a rule about 1 time in 4.
 2. **It does not show a gain.** The interval includes 1, and the gain shrank from round to round.
 3. **Arenas 2 and 3 were faster with it in all six pairs,** by 15 to 19% on average. Arena 1 was a few seconds slower in all three.
-4. **Arena 4 says little,** because its time depends on how often OpenCode has to summarize ("compact") the conversation. Without the adapter that happened twice, once and not at all; with it, once in every run. The two extremes, 0.60 and 1.74, are the two pairs where these numbers differ.
+4. **Arena 4 says little.** Its times vary most, and the extremes came together with a different number of summaries ("compactions") by OpenCode: 0.60 where plain Swift had two and the adapter one, 1.74 where plain Swift had none and the adapter one. Three pairs cannot show that this is the cause.
+
+**More rounds are allowed but would hardly settle it:** to reach the Pi test's final limit of 0.85 after eight rounds, the next five would have to average 0.81, as fast as the best round so far.
 
 **Where the time went:** with the adapter the model wrote 30,266 instead of 41,958 tokens, 28% fewer, and 21% fewer without Arena 4. Writing took 1,577 instead of 2,208 seconds. Reading prompts took about the same, 2,104 and 2,040 seconds.
 
