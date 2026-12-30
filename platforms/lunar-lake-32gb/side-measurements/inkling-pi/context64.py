@@ -4,6 +4,7 @@
 Six sessions: both Pi versions, seeds 101-103, in the order of the earlier 131072 runs.
 `context64.py check` starts nothing. `context64.py run <commit>` runs that exact commit.
 """
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -33,6 +34,7 @@ MARKERS = ["speculative implementation 'ngram-mod'", "context checkpoints enable
            "loaded multimodal model, '/models/mmproj-Inkling-2-Mini-BF16.gguf'"]
 # KiB of MemAvailable. Below FLOOR stops at once, below LOW after ten seconds.
 FLOOR, LOW = 1024 * 1024, 2 * 1024 * 1024
+CONTAINER = []
 
 
 def flags(cfg):
@@ -51,21 +53,36 @@ def available():
     return int(text.split("MemAvailable:")[1].split()[0])
 
 
-def servers():
-    for pid in sp.run(["pgrep", "-x", "llama-server"], text=True, capture_output=True).stdout.split():
+@contextmanager
+def named_container(env, make=a.container_env):
+    """Remember the unique name of this run's container for the memory stop."""
+    with make(env) as out:
+        CONTAINER[:] = [out["INKLING_CONTAINER"]]
         try:
-            if a.TARGET.encode() in Path("/proc", pid, "cmdline").read_bytes().split(b"\0"):
-                yield int(pid)
+            yield out
+        finally:
+            CONTAINER.clear()
+
+
+def servers(names):
+    """Servers directly under the conmon of these containers, without starting a process."""
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if names and (proc / "comm").read_text().strip() == "llama-server":
+                parent = (proc / "stat").read_text().rsplit(")", 1)[1].split()[1]
+                if names[0].encode() in Path("/proc", parent, "cmdline").read_bytes().split(b"\0"):
+                    yield int(proc.name)
         except OSError:
             pass
 
 
 def stop_run(kib):
-    """End the server at once; the main thread then unwinds and cleans up."""
     a.say(f"MEMORY STOP: {kib // 1024} MiB available")
-    for pid in servers():
-        os.kill(pid, signal.SIGKILL)
-    os.kill(os.getpid(), signal.SIGTERM)
+    for pid in servers(list(CONTAINER)):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def watch(read=available, stop=stop_run, sleep=time.sleep):
@@ -77,6 +94,14 @@ def watch(read=available, stop=stop_run, sleep=time.sleep):
         if kib < FLOOR or since >= 10:
             return stop(kib)
         sleep(1)
+
+
+def guard(run=watch):
+    """However the watch ends, even by an error, the driver ends too and cleans up."""
+    try:
+        run()
+    finally:
+        os.kill(os.getpid(), signal.SIGTERM)
 
 
 def settle(seconds=90):
@@ -115,8 +140,9 @@ def main():
                          sha256={str(p): h for p, h in a.CHECKSUMS.items()}))
     ledger = a.DATA / "results.txt"
     ledger.touch()
+    a.container_env = named_container
     settle()  # Swift's memory comes back first; only then watch for low memory
-    threading.Thread(target=watch, daemon=True).start()
+    threading.Thread(target=guard, daemon=True).start()
     next_health = time.monotonic() + 3600
     for n, j in enumerate(todo, 1):
         run = a.DATA / "arena4" / j["label"]
