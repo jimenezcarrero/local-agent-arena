@@ -11,6 +11,7 @@ from pathlib import Path
 import signal
 import subprocess as sp
 import sys
+import threading
 import time
 
 import config
@@ -28,12 +29,14 @@ CTX = 65536
 # conversations, eight checkpoints, drafts also from the conversation.
 MERGED = ["--cache-ram", "0", "--ctx-checkpoints", "8",
           "--spec-ngram-mod-n-min", "24", "--spec-ngram-mod-n-max", "128"]
-MARKERS = ["context checkpoints enabled, max = 8,", "loaded multimodal model, '/models/mmproj-Inkling-2-Mini-BF16.gguf'"]
-LOW = 1024 * 1024  # KiB of MemAvailable; two samples in a row below it stop the run
+MARKERS = ["speculative implementation 'ngram-mod'", "context checkpoints enabled, max = 8,",
+           "loaded multimodal model, '/models/mmproj-Inkling-2-Mini-BF16.gguf'"]
+# KiB of MemAvailable. Below FLOOR stops at once, below LOW after ten seconds.
+FLOOR, LOW = 1024 * 1024, 2 * 1024 * 1024
 
 
 def flags(cfg):
-    out = a.flags(dict(cfg, vision=True))
+    out = a.flags(cfg)
     out[out.index("--spec-type") + 1] = "draft-dflash2,ngram-mod"
     return out + MERGED
 
@@ -43,16 +46,37 @@ def jobs(cfg):
             for j in a.plan() if j["step"] == "4b"]
 
 
-def memory_stop(sample):
-    low = 0
+def available():
+    text = Path("/proc/meminfo").read_text()
+    return int(text.split("MemAvailable:")[1].split()[0])
 
-    def checked(label):
-        nonlocal low
-        rec = sample(label)
-        low = low + 1 if rec["MemAvailable"] < LOW else 0
-        a.ensure(low < 2, "less than 1 GiB available twice in a row; stopping")
-        return rec
-    return checked
+
+def servers():
+    for pid in sp.run(["pgrep", "-x", "llama-server"], text=True, capture_output=True).stdout.split():
+        try:
+            if a.TARGET.encode() in Path("/proc", pid, "cmdline").read_bytes().split(b"\0"):
+                yield int(pid)
+        except OSError:
+            pass
+
+
+def stop_run(kib):
+    """End the server at once; the main thread then unwinds and cleans up."""
+    a.say(f"MEMORY STOP: {kib // 1024} MiB available")
+    for pid in servers():
+        os.kill(pid, signal.SIGKILL)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def watch(read=available, stop=stop_run, sleep=time.sleep):
+    """Every second, apart from the harness's own slower samples."""
+    since = 0
+    while True:
+        kib = read()
+        since = since + 1 if kib < LOW else 0
+        if kib < FLOOR or since >= 10:
+            return stop(kib)
+        sleep(1)
 
 
 def settle(seconds=90):
@@ -71,7 +95,7 @@ def main():
     mode = sys.argv[1]
     a.ensure(mode in ("check", "run"), "check or run")
     os.umask(0o077)
-    cfg = json.loads(a.SELECTED.read_text())["cfg"]
+    cfg = dict(json.loads(a.SELECTED.read_text())["cfg"], vision=True)
     todo = jobs(cfg)
     a.ensure(len(todo) == 6, "expected six sessions")
     here = Path(__file__).resolve()
@@ -91,7 +115,7 @@ def main():
                          sha256={str(p): h for p, h in a.CHECKSUMS.items()}))
     ledger = a.DATA / "results.txt"
     ledger.touch()
-    a.sample = memory_stop(a.sample)
+    threading.Thread(target=watch, daemon=True).start()
     next_health = time.monotonic() + 3600
     for n, j in enumerate(todo, 1):
         run = a.DATA / "arena4" / j["label"]
@@ -105,8 +129,6 @@ def main():
             text = log.read_text(errors="replace")
             for marker in MARKERS:
                 a.ensure(marker in text, "missing " + marker)
-            if "speculative implementation 'ngram-mod'" not in text:
-                a.say("CHECK: no ngram-mod line in", log)
         a.say(ledger.read_text().splitlines()[-2])
     a.audit("oom_exposure.py", "oom.txt", time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400)), a.DATA)
     a.audit("restart_causes.py", "restarts.txt", *sorted((a.DATA / "arena4").iterdir()))
