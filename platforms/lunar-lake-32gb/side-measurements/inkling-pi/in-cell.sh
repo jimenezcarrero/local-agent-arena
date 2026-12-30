@@ -15,7 +15,10 @@ case "${0##*/}" in
 esac
 case "${BRIDGE_PI:?}" in
   0.80.10) pi_dir=$root/pi ;;
-  1.10.0) pi_dir=/usr/lib/pi-coding-agent ;;
+  1.10.0)
+    pi_dir=/usr/lib/pi-coding-agent
+    # A private copy, for when the installed Pi has moved on.
+    if [[ -d $root/pi-1.10.0 ]]; then pi_dir=$root/pi-1.10.0; fi ;;
   *) exit 64 ;;
 esac
 [[ $PWD == "$root"/*/work ]] || exit 65
