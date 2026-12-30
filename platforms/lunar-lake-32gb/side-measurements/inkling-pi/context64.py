@@ -115,6 +115,7 @@ def main():
                          sha256={str(p): h for p, h in a.CHECKSUMS.items()}))
     ledger = a.DATA / "results.txt"
     ledger.touch()
+    settle()  # Swift's memory comes back first; only then watch for low memory
     threading.Thread(target=watch, daemon=True).start()
     next_health = time.monotonic() + 3600
     for n, j in enumerate(todo, 1):
