@@ -105,6 +105,58 @@ Separate follow-up: Arena 4 at 131072, --ctx-checkpoints 4
   Four checkpoints look useful for memory on this machine, rather than
   a reliable decode speedup. See evidence/cp4/ and EXECUTION.txt.
 
+Second follow-up, 2026-12-31: Arena 4 at 65536 with Omarchy's settings
+  Omarchy made 64K the default for this model on Arc 140V laptops in
+  omacom/omarchy-local-ai#222. This laptop has an Arc 130V, which Omarchy
+  puts in the same group (intel-arc-140v). The same six cells were run
+  with those settings: vision projector loaded, --cache-ram 0, --ctx-checkpoints 8,
+  --spec-type draft-dflash2,ngram-mod. All six passed all four checks.
+  All guards intact, no compactions, timeouts, connection interruptions,
+  server restarts, uncovered runs or server OOM kills. All six request
+  samples matched. Six sessions in 1h09m34s.
+
+  Arena 4 by window        32768     65536    131072    131072
+  Checkpoint cap              32         8        32         4
+  Passes                     4/6       6/6       6/6       6/6
+  Pi 0.80.10 median s       1275       609       904      1060
+  Pi 1.10.0 median s         435       568       621       532
+  Peak server GTT GiB      15.86     17.34     19.20     19.19
+  Peak server VmRSS GiB    10.22      2.20      6.65      1.38
+  Min MemAvailable GiB      0.00      1.74      0.00      3.83
+  Sessions with server swap  2/6       0/6       5/6       0/6
+  Pooled decode tok/s      11.64     10.37     10.93     11.13
+
+  The 32K medians include its two failures.
+
+  The largest slot use was 44549 tokens (1.10.0 seed 103), then 40238
+  (0.80.10 seed 101). Both are above 32768; the other four stayed under
+  22000. The 64K window was never filled, so nothing here shows what
+  happens when it is. Times per seed 101/102/103: 779/543/609 s with
+  0.80.10 and 446/568/1136 s with 1.10.0.
+
+  Several settings changed at once compared with every earlier column,
+  and the sessions are not the same work. This shows that the new
+  default completes the task here, not which setting made a difference.
+  Three pairs do not rank the two Pi versions.
+
+  Drafts, accepted / generated tokens over the six sessions:
+    draft-dflash2   17223 / 26646   64.6%   (cap 4 run: 66.6%)
+    ngram-mod        1063 / 22211    4.8%   (186 drafts)
+    both            18286 / 48857   37.4%   (sum of the request lines)
+  The raw ngram-mod counter says 1249. In this build it counts one token
+  too many for each of its 186 drafts, because it is updated before the
+  replayed token is taken off; the request lines confirm the difference. Decode by version: 15374/1452.785 = 10.58 (0.80.10) and
+  16557/1625.692 = 10.18 tok/s (1.10.0), all 195 requests timed. A run
+  without ngram-mod would be needed to tell whether it costs time here.
+
+  Memory: 1.74 GiB was the low point of the first two minutes, with a
+  browser open that the operator then closed; 2.53 GiB afterwards. Peak
+  full memory pressure 2.82% (avg10). Checkpoints reached 8 of 8 in
+  two sessions and 7 of 8 in four, up to 203.694 MiB apiece; one was
+  restored (1.10.0 seed 103). AC on 426 of 426
+  samples. Package peak 96 C; throttle counter 232 to 275, against no
+  increase in the cap 4 run. See evidence/c64/ and EXECUTION.txt.
+
 See SCREEN.txt, EXECUTION.txt and files.txt. The source of record is the
 ledger in evidence/results.txt. Run compare.py on the original private
 ~/bench-runs/inkling-night/data tree. evidence/attempts.json includes
