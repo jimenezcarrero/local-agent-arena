@@ -166,6 +166,24 @@ class Rehearsal(test_long.Rehearsal):
         self.assertEqual((self.root / "data/arena5/s106-a5-64k-ud/work/Model.js").read_text().splitlines()[0], "0")
 
 
+    def test_the_time_limit_ends_the_harder_task_and_the_file_is_graded_as_it_is(self):
+        solve = f"cat > Model.js <<'END'\n{SOLVED.read_text()}\nEND\n"
+        with patch.dict(decision.TASK, {1: 8, 5: 8}), patch.dict(decision.TURN, {1: 8, 5: 8}):
+            for seed, arena, commands, expected in ((101, 5, solve, ("pass", "all checks passed")), (102, 5, "", ("not passed", "final checks failed")),
+                                                    (103, 1, "", ("not passed", "task time limit"))):
+                with self.subTest(seed):
+                    row, = self.attempt([(arena, "ud", seed, 65536)], [commands + "sleep 60"])
+                    self.assertEqual((row["outcome"], row["reason"], row["task_s"]), (*expected, 8))
+                    turn, = json.loads((self.root / long.name((arena, "ud", seed, 65536)) / "result.json").read_text())["turns"]
+                    self.assertTrue(turn["timed_out"])
+
+    def test_a_fault_of_the_harness_after_the_time_limit_is_not_a_failed_task(self):
+        with patch.dict(decision.TASK, {5: 8}), patch.dict(decision.TURN, {5: 8}), \
+                patch.object(arenas.Arenas, "settle", side_effect=RuntimeError("relay gone")):
+            row, = self.attempt([(5, "ud", 101, 65536)], ["sleep 60"])
+        self.assertEqual((row["outcome"], row["reason"]), ("missing", "RuntimeError: relay gone"))
+
+
 for inherited in [n for n in dir(test_long.Rehearsal) if n.startswith("test_") and n not in vars(Rehearsal)]:
     setattr(Rehearsal, inherited, None)  # They run in their own suite.
 
