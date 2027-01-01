@@ -3,6 +3,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import unittest
@@ -103,6 +104,26 @@ class Plan(unittest.TestCase):
         command = arenas.unit_command(Path("/r"), Path("/s"), arenas.CEILING, 7., 0.)
         command = command[command.index(sys.executable):]
         self.assertEqual(command[2:5], [str(setups.HERE / "arenas.py"), "worker", "/r"])
+
+
+class Desktop(unittest.TestCase):
+    def test_a_lock_or_a_closed_lid_is_noted_and_a_screensaver_stops(self):
+        calm = dict(stayAwake=False, screensaverStarted=False, processes=dict(screensaver=False, lock=False))
+        with tempfile.TemporaryDirectory() as folder:
+            lid, log = Path(folder) / "LID0/state", Path(folder) / "desktop.jsonl"
+            lid.parent.mkdir()
+            with patch.object(arenas, "LID", Path(folder)), patch.dict(arenas.seen, log=log, last=None), \
+                    patch.object(session.screen.idle_hold, "status", return_value=calm) as status, \
+                    patch.object(session.screen, "output") as locked:
+                for state, answer in (("open", "false"), ("open", "false"), ("closed", "true"), ("closed", "true")):
+                    lid.write_text(f"state:      {state}\n")
+                    locked.return_value = answer
+                    self.assertEqual(session.screen.desktop(), calm)
+                rows = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual([(row["locked"], row["lid"]) for row in rows], [("false", ["open"]), ("true", ["closed"])])
+                status.return_value = dict(calm, screensaverStarted=True)
+                with self.assertRaises(session.screen.HardStop):
+                    session.screen.desktop()
 
 
 class Quick(arenas.Arenas):
